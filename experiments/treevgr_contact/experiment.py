@@ -451,12 +451,14 @@ def report_result(rows, result, frozen, task, review=None):
     if method in {"vrga", "vrr"}:
         field = "vrga_localized" if method == "vrga" else "vrr_applied"
         report[field + "_n"] = sum(bool(s.get(field)) for s in stats)
+        report["eligible_or_applied_n"] = report[field + "_n"]
     if method == "adaptvis":
         report["temperature_choices"] = {**selection, "baseline_fallback": len(rows) - sum(selection.values())}
-        report["eligible_or_applied_n"] = sum(selection.values())
+        report["eligible_or_applied_n"] = sum(s.get("visual_keys_scaled", 0) > 0 for s in stats)
     if method == "ars":
         report["rve_applied_n"] = {arm: sum(result[(row["id"], arm)]["stats"].get("rve_layer_calls", 0) > 0
                                           for row in rows) for arm in (method, control)}
+        report["eligible_or_applied_n"] = report["rve_applied_n"][method]
     return report
 
 

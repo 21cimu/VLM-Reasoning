@@ -17,13 +17,15 @@ class RelationAttentionTest(unittest.TestCase):
         for row, margin in zip(rows, (3., 0.1, None)):
             for arm in ARMS["adaptvis"]:
                 pred = "B" if arm == "smooth" else "A"
-                predictions[row["id"], arm] = dict(pred=pred, margin=margin, seconds=0., stats={},
+                stats = {"visual_keys_scaled": 1} if arm != "baseline" else {}
+                predictions[row["id"], arm] = dict(pred=pred, margin=margin, seconds=0., stats=stats,
                                                     run_identity="synthetic")
         frozen = freeze(rows, predictions, "adaptvis")
         report = report_result(rows, predictions, frozen, "contact")
         choices = adaptations(rows, predictions, frozen["thresholds"]["confidence"], 42)
         self.assertEqual(choices, dict(smooth=1, sharpen=1))
         self.assertEqual(report["temperature_choices"]["baseline_fallback"], 1)
+        self.assertEqual(report["eligible_or_applied_n"], 2)
         self.assertEqual(report["groups"]["all"]["adaptvis_vs_baseline"]["target_correct"], 3)
         self.assertEqual(sorted(predictions[r["id"], "adaptvis"]["pred"] for r in rows),
                          sorted(predictions[r["id"], "adaptvis_random"]["pred"] for r in rows))

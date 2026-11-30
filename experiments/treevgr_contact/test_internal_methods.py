@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
 
-from experiment import CONFIG
+from experiment import ARMS, CONFIG, report_result
 from internal_methods import attach_vrga, attach_vrr, vrga_inputs, vrga_model_class
 
 
@@ -27,6 +27,18 @@ def tiny_inputs(model_class=Qwen2_5_VLForConditionalGeneration, backend="sdpa"):
 
 
 class InternalMethodsTest(unittest.TestCase):
+    def test_report_counts_internal_activation(self):
+        rows = [dict(id="case", gt="A", image_key="image", valid_opts=["A", "B"])]
+        for method, signal in (("vrga", {"vrga_localized": True}), ("vrr", {"vrr_applied": True}),
+                               ("ars", {"rve_layer_calls": 2})):
+            with self.subTest(method=method):
+                predictions = {("case", arm): dict(pred="A", margin=1., seconds=0.,
+                                                     stats=signal if arm == method else {})
+                               for arm in ARMS[method]}
+                frozen = dict(method=method, thresholds={}, bias=0., run_identity="synthetic")
+                report = report_result(rows, predictions, frozen, "contact")
+                self.assertEqual(report["eligible_or_applied_n"], 1)
+
     def test_vrr_changes_prefill_and_removes_hooks(self):
         model, inputs = tiny_inputs()
         spec = CONFIG["vrr"]
@@ -52,7 +64,14 @@ class InternalMethodsTest(unittest.TestCase):
                 return [7, 8, 9]
 
         options = vrga_inputs(model, Tokenizer(), inputs["input_ids"], inputs["image_grid_thw"], "Question")
-        with torch.inference_mode(), attach_vrga(model, options):
-            output = model.generate(**inputs, return_dict_in_generate=False)
-        self.assertEqual(output.shape[-1], inputs["input_ids"].shape[-1] + 2)
+        generate = dict(inputs, return_dict_in_generate=True, output_logits=True)
+        with torch.inference_mode():
+            baseline = model.generate(**generate)
+            with attach_vrga(model, options):
+                output = model.generate(**generate)
+            repeated = model.generate(**generate)
+        self.assertEqual(output.sequences.shape[-1], inputs["input_ids"].shape[-1] + 2)
         self.assertTrue(model.model.language_model.image_focus[0])
+        self.assertTrue(torch.equal(output.logits[0], baseline.logits[0]))
+        self.assertFalse(torch.allclose(output.logits[1], baseline.logits[1]))
+        self.assertTrue(torch.equal(repeated.logits[1], baseline.logits[1]))
