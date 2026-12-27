@@ -1,0 +1,208 @@
+"""Unit tests for Stage 1 EVPV checklist parsing, fallback extraction, Local EVPV & RelPRM hook."""
+
+from __future__ import annotations
+
+import json
+
+from hsgg_evpv.checklist import parse_initial_reasoning
+from hsgg_evpv.local_evpv import compute_global_evpv_reliability, verify_all_claims
+from hsgg_evpv.metrics import evaluate_relprm_sensitivity
+from hsgg_evpv.schemas import (
+    ContrastiveRelationScore,
+    EntityNode,
+    PairGeometryEvidence,
+    PipelineConfig,
+    RelationEvidence,
+    SpatialQuestion,
+    VisualDependencyClaim,
+)
+
+
+def _sample_ego_question() -> SpatialQuestion:
+    return SpatialQuestion.from_row(
+        {
+            "id": 101,
+            "image_path": "ego_01.jpg",
+            "image_resolution": "640x480",
+            "view": "ego",
+            "hop": "3hop",
+            "question": (
+                "From the perspective of the person wearing white, who among the sitting people "
+                "to his right is closest to him? "
+                "<choice>(a) woman holding white bowl, (b) woman in black holding food, "
+                "(c) man in black holding food, (d) person with sunglasses on head</choice> "
+                "And provide the bounding box coordinate of the region related to your answer."
+            ),
+            "question_tag": (
+                "From the perspective of the person wearing white, who among the <ATT>sitting people</ATT> "
+                "<POS>to his right</POS> is <REL>closest</REL> to him?"
+            ),
+            "answer": "(b) woman in black holding food",
+            "bbox": [100.0, 120.0, 120.0, 200.0],
+        }
+    )
+
+
+def test_parse_fenced_checklist_json_and_resolve_ego_pronoun() -> None:
+    q = _sample_ego_question()
+    raw = (
+        "Here is my analysis:\n```json\n"
+        + json.dumps(
+            {
+                "reasoning_steps": [
+                    {
+                        "step_text": "The person wearing white is facing toward the camera.",
+                        "visual_dependency": {
+                            "type": "perspective",
+                            "subject": "person wearing white",
+                            "predicate": "facing",
+                            "object": "toward_camera",
+                            "view": "ego",
+                            "ref_anchor": "person wearing white",
+                        },
+                    },
+                    {
+                        "step_text": "The man in black holding food is to his right.",
+                        "visual_dependency": {
+                            "type": "position",
+                            "subject": "man in black holding food",
+                            "predicate": "to his right",
+                            "object": "him",
+                            "view": "ego",
+                            "ref_anchor": "person wearing white",
+                        },
+                    },
+                    {
+                        "step_text": "Therefore choose option (c).",
+                        "visual_dependency": None,
+                    },
+                ],
+                "answer": "(c) man in black holding food",
+                "bounding_box": [680, 430, 990, 870],
+            }
+        )
+        + "\n```"
+    )
+    out = parse_initial_reasoning(raw, q)
+    assert out.parse_ok is True
+    assert out.answer_letter == "c"
+    assert len(out.steps) == 3
+    assert len(out.claims) == 2
+    assert out.claims[1].predicate == "right_of"
+    # Pronoun "him" must resolve to explicit ego anchor.
+    assert out.claims[1].obj == "person wearing white"
+    assert out.pred_bbox_norm == [0.68, 0.43, 0.99, 0.87]
+
+
+def test_fallback_extractor_runs_when_vlm_omits_checklist() -> None:
+    q = _sample_ego_question()
+    raw = "Answer: (b) woman in black holding food\nBounding Box: [150, 250, 350, 660]"
+    out = parse_initial_reasoning(raw, q)
+    assert out.answer_letter == "b"
+    assert out.pred_bbox_norm == [0.15, 0.25, 0.35, 0.66]
+    preds = {c.predicate for c in out.claims}
+    assert "facing" in preds
+    assert "right_of" in preds
+    assert "closest_to" in preds
+    assert "has_attribute" in preds
+
+
+def test_local_evpv_isolates_conflicting_claim_without_contaminating_valid_claim() -> None:
+    c1 = VisualDependencyClaim(
+        claim_id="c1",
+        step_index=1,
+        claim_type="position",
+        subject="lamp",
+        predicate="on_left_side",
+        obj=None,
+        view="exo",
+    )
+    c2 = VisualDependencyClaim(
+        claim_id="c2",
+        step_index=2,
+        claim_type="relation",
+        subject="lamp",
+        predicate="in_front_of",
+        obj="sofa",
+        view="exo",
+    )
+
+    ev1 = RelationEvidence(
+        claim_id="c1",
+        subject_nodes=[EntityNode(node_id="e1", label="lamp", bbox_norm=[0.1, 0.2, 0.2, 0.6], confidence=0.95)],
+        geometry=PairGeometryEvidence(
+            d_2d=0.0, d_depth=0.0, d_raw=0.0, scale_factor=0.0, d_final=0.0,
+            tau=0.3, passed_garf=True, dx=-0.35, dy=0.0, geom_score=0.92, geom_verdict="SUPPORTED",
+        ),
+        gg_crd=ContrastiveRelationScore(
+            claimed_predicate="on_left_side",
+            candidate_predicates=["on_left_side", "on_right_side", "center"],
+            expert_probs={"on_left_side": 0.90, "on_right_side": 0.05, "center": 0.05},
+            amateur_probs={"on_left_side": 0.60, "on_right_side": 0.20, "center": 0.20},
+            contrastive_probs={"on_left_side": 0.94, "on_right_side": 0.03, "center": 0.03},
+            best_predicate="on_left_side",
+            claimed_prob=0.94,
+            best_prob=0.94,
+            amateur_claimed_prob=0.60,
+            hallucination_gap=-0.34,
+            antonym_prob=0.03,
+        ),
+    )
+    ev2 = RelationEvidence(
+        claim_id="c2",
+        subject_nodes=[EntityNode(node_id="e1", label="lamp", bbox_norm=[0.1, 0.2, 0.2, 0.6], depth_median=0.80, confidence=0.95)],
+        object_nodes=[EntityNode(node_id="e2", label="sofa", bbox_norm=[0.2, 0.4, 0.6, 0.8], depth_median=0.30, confidence=0.95)],
+        geometry=PairGeometryEvidence(
+            d_2d=0.25, d_depth=0.50, d_raw=0.75, scale_factor=0.45, d_final=0.34,
+            tau=0.3, passed_garf=False, dx=-0.25, dy=-0.20, dz=0.50, geom_score=0.10, geom_verdict="CONTRADICTED",
+            geom_reason="exo dz=+0.500 (positive means behind)",
+        ),
+        gg_crd=ContrastiveRelationScore(
+            claimed_predicate="in_front_of",
+            candidate_predicates=["in_front_of", "behind", "same_depth"],
+            expert_probs={"in_front_of": 0.20, "behind": 0.75, "same_depth": 0.05},
+            amateur_probs={"in_front_of": 0.65, "behind": 0.25, "same_depth": 0.10},
+            contrastive_probs={"in_front_of": 0.08, "behind": 0.90, "same_depth": 0.02},
+            best_predicate="behind",
+            claimed_prob=0.08,
+            best_prob=0.90,
+            amateur_claimed_prob=0.65,
+            hallucination_gap=0.57,
+            antonym_prob=0.90,
+        ),
+    )
+
+    vers, global_r = verify_all_claims([c1, c2], [ev1, ev2], PipelineConfig())
+    assert vers[0].status == "SUPPORTED"
+    assert vers[0].reliability_p >= 0.85
+    assert vers[1].status == "CONFLICT"
+    assert vers[1].suggested_predicate == "behind"
+    assert vers[1].reliability_p <= 0.30
+    assert global_r == compute_global_evpv_reliability(vers)
+
+    # RelPRM perturbation sensitivity hook: flipping clean evidence -> contradictory evidence must drop p_j sharply.
+    clean_ev2 = RelationEvidence(
+        claim_id="c2",
+        subject_nodes=ev2.subject_nodes,
+        object_nodes=ev2.object_nodes,
+        geometry=PairGeometryEvidence(
+            d_2d=0.20, d_depth=0.20, d_raw=0.40, scale_factor=0.40, d_final=0.16,
+            tau=0.3, passed_garf=True, dx=-0.20, dy=0.0, dz=-0.20, geom_score=0.90, geom_verdict="SUPPORTED",
+        ),
+        gg_crd=ContrastiveRelationScore(
+            claimed_predicate="in_front_of",
+            candidate_predicates=["in_front_of", "behind", "same_depth"],
+            expert_probs={"in_front_of": 0.88, "behind": 0.08, "same_depth": 0.04},
+            amateur_probs={"in_front_of": 0.50, "behind": 0.40, "same_depth": 0.10},
+            contrastive_probs={"in_front_of": 0.93, "behind": 0.05, "same_depth": 0.02},
+            best_predicate="in_front_of",
+            claimed_prob=0.93,
+            best_prob=0.93,
+            amateur_claimed_prob=0.50,
+            hallucination_gap=-0.43,
+            antonym_prob=0.05,
+        ),
+    )
+    sens = evaluate_relprm_sensitivity(c2, clean_ev2, ev2, PipelineConfig())
+    assert sens["flipped_to_conflict"] is True
+    assert sens["delta_p"] < -0.50

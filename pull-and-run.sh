@@ -2,35 +2,71 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: bash pull-and-run.sh multihopspatial {prepare|smoke|full}\n'
+  cat <<'EOF'
+Usage:
+  bash pull-and-run.sh multihopspatial {prepare|smoke|full}
+  bash pull-and-run.sh hsgg_evpv {prepare|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo} [ablation]
+EOF
 }
 
-if [[ "$#" -eq 1 && "$1" == --help ]]; then
+if [[ "$#" -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
   usage
   exit 0
 fi
-if [[ "$#" -ne 2 || "$1" != multihopspatial || ( "$2" != prepare && "$2" != smoke && "$2" != full ) ]]; then
+if [[ "$#" -lt 2 || "$#" -gt 3 ]]; then
   usage >&2
   exit 2
 fi
 
-remote=https://github.com/21cimu/VLM-Reasoning.git
+exp="$1"
+mode="$2"
+extra="${3:-}"
+
+case "$exp" in
+  multihopspatial)
+    if [[ "$#" -ne 2 || ( "$mode" != prepare && "$mode" != smoke && "$mode" != full ) ]]; then
+      usage >&2
+      exit 2
+    fi
+    ;;
+  hsgg_evpv)
+    case "$mode" in
+      prepare|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo) ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+remote="${VLM_REPO_REMOTE:-https://github.com/21cimu/VLM-Reasoning.git}"
+branch="${VLM_REPO_BRANCH:-hsgg-evpv}"
 export VLM_ROOT_DIR="${VLM_ROOT_DIR:-/home/ubuntu/vLM-reasoning}"
 checkout="${VLM_REPO_DIR:-$VLM_ROOT_DIR/repo}"
 mkdir -p "$(dirname -- "$checkout")"
+
 if [[ -e "$checkout/.git" ]]; then
   if [[ "$(git -C "$checkout" remote get-url origin)" != "$remote" ||
-        "$(git -C "$checkout" branch --show-current)" != main ]]; then
-    printf 'Expected a main checkout of %s at %s\n' "$remote" "$checkout" >&2
+        "$(git -C "$checkout" branch --show-current)" != "$branch" ]]; then
+    printf 'Expected a %s checkout of %s at %s\n' "$branch" "$remote" "$checkout" >&2
     exit 1
   fi
   git -C "$checkout" diff --quiet HEAD -- || {
     printf 'Tracked files have local changes in %s\n' "$checkout" >&2
     exit 1
   }
-  git -C "$checkout" pull --ff-only origin main
+  git -C "$checkout" pull --ff-only origin "$branch"
 else
-  git clone --branch main "$remote" "$checkout"
+  git clone --branch "$branch" "$remote" "$checkout"
 fi
 
-exec bash "$checkout/experiments/multihopspatial/run.sh" "$2"
+if [[ "$exp" == multihopspatial ]]; then
+  exec bash "$checkout/experiments/multihopspatial/run.sh" "$mode"
+fi
+
+if [[ -n "$extra" ]]; then
+  exec bash "$checkout/experiments/hsgg_evpv/run.sh" "$mode" "$extra"
+fi
+exec bash "$checkout/experiments/hsgg_evpv/run.sh" "$mode"
