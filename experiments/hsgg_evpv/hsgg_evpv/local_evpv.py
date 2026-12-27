@@ -67,6 +67,12 @@ def _check_multi_instance_conflict(
     return False, None, ""
 
 
+def compute_evpv_gate(reliability: float, tau: float = 0.5, beta: float = 10.0) -> float:
+    """EVPV Eq. (9) smooth reliability gating factor: alpha(r) = sigmoid(beta * (r - tau))."""
+    x = max(-40.0, min(40.0, beta * (reliability - tau)))
+    return round(1.0 / (1.0 + math.exp(-x)), 5)
+
+
 def verify_claim_with_evidence(
     claim: VisualDependencyClaim,
     evidence: RelationEvidence,
@@ -74,7 +80,7 @@ def verify_claim_with_evidence(
     initial_pred_bbox_norm: list[float] | None = None,
     image_size: tuple[int, int] = (1000, 1000),
 ) -> ClaimVerification:
-    """Compute independent local reliability p_j and conflict status for a single claim.
+    """Compute independent local reliability p_j, gate alpha(p_j), and conflict status.
 
     Pure function by design so RelPRM perturbation & evidence sensitivity tests can invoke
     it directly on perturbed claims or perturbed RelationEvidence objects.
@@ -82,6 +88,21 @@ def verify_claim_with_evidence(
     cfg = config or PipelineConfig()
     pred = canonicalize_predicate(claim.predicate)
     antonym = get_antonym(pred)
+
+    # EVPV Appendix B.1 safeguard: unclassifiable vague predicates get neutral p_j = 0.5.
+    if pred == "related_to" and evidence.geometry is None and evidence.gg_crd is None and evidence.attribute_support is None:
+        return ClaimVerification(
+            claim_id=claim.claim_id,
+            step_index=claim.step_index,
+            predicate=pred,
+            p_entity=0.5,
+            p_geom=None,
+            p_crd=None,
+            reliability_p=0.5,
+            local_gate_alpha=compute_evpv_gate(0.5, tau=cfg.evpv_gate_tau, beta=cfg.evpv_gate_beta),
+            status="UNCERTAIN",
+            evidence_summary="Unclassifiable claim assigned neutral support p=0.50 (EVPV Appendix B.1)",
+        )
 
     # 1. Entity grounding reliability p_entity
     needs_object = (
@@ -221,6 +242,7 @@ def verify_claim_with_evidence(
         p_geom=round(p_geom, 4) if p_geom is not None else None,
         p_crd=round(p_crd, 4) if p_crd is not None else None,
         reliability_p=reliability_p,
+        local_gate_alpha=compute_evpv_gate(reliability_p, tau=cfg.evpv_gate_tau, beta=cfg.evpv_gate_beta),
         status=status,
         conflict_type=conflict_type,
         suggested_predicate=suggested_predicate,

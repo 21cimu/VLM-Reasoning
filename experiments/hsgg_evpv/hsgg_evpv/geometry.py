@@ -295,6 +295,27 @@ def _directional_score(signed_delta: float, margin: float = 0.03) -> tuple[float
     return 0.5, "NEUTRAL"
 
 
+def compute_depth_range(depth_map: Any) -> float:
+    """Return scene depth span delta_Z = max(Z) - min(Z) for HSGG GA-RF Eq. (3)."""
+    if depth_map is None:
+        return 1.0
+    if hasattr(depth_map, "detach"):
+        depth_map = depth_map.detach().cpu().tolist()
+    elif hasattr(depth_map, "tolist"):
+        depth_map = depth_map.tolist()
+    if not depth_map or not depth_map[0]:
+        return 1.0
+    h = len(depth_map)
+    w = len(depth_map[0])
+    step_y = max(1, h // 32)
+    step_x = max(1, w // 32)
+    vals = [float(depth_map[r][c]) for r in range(0, h, step_y) for c in range(0, w, step_x)]
+    if not vals:
+        return 1.0
+    span = max(vals) - min(vals)
+    return span if span > 1e-6 else 1.0
+
+
 def evaluate_spatial_geometry(
     predicate: str,
     subj_box: Sequence[float],
@@ -304,6 +325,7 @@ def evaluate_spatial_geometry(
     view: str = "exo",
     ego_heading: str | None = None,
     image_size: tuple[int, int] = (1000, 1000),
+    delta_z: float = 1.0,
     tau: float = 0.3,
 ) -> PairGeometryEvidence:
     """Evaluate geometric consistency of a spatial predicate under Exo or Ego view."""
@@ -344,7 +366,7 @@ def evaluate_spatial_geometry(
         return geom
 
     geom = compute_garf(
-        sb, obj_box, z_i=subj_z, z_j=obj_z, image_size=image_size, tau=tau
+        sb, obj_box, z_i=subj_z, z_j=obj_z, image_size=image_size, delta_z=delta_z, tau=tau
     )
     geom.ego_heading = ego_heading
     dx, dy, dz = geom.dx, geom.dy, geom.dz

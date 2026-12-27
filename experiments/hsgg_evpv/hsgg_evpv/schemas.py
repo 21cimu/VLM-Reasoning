@@ -221,7 +221,8 @@ class ClaimVerification:
     p_geom: float | None
     p_crd: float | None
     reliability_p: float
-    status: str  # SUPPORTED | CONFLICT | UNCERTAIN
+    local_gate_alpha: float = 0.5  # EVPV Eq. (9) localized to claim j: sigmoid(beta*(p_j - tau))
+    status: str = "UNCERTAIN"  # SUPPORTED | CONFLICT | UNCERTAIN
     conflict_type: str | None = None
     suggested_predicate: str | None = None
     suggested_entity: str | None = None
@@ -254,10 +255,12 @@ class PipelineConfig:
     crd_beta: float = 0.1
     bhep_max_depth: int = 2  # On-demand root + attribute/part level
 
-    # Local EVPV thresholds
+    # Local EVPV thresholds & EVPV Eq. (9) reliability gating parameters
     support_threshold: float = 0.65
     conflict_threshold: float = 0.45
     antonym_veto_threshold: float = 0.55
+    evpv_gate_tau: float = 0.5
+    evpv_gate_beta: float = 10.0
     uncertain_triggers_reobserve: bool = False
 
     # Active local re-observation & revision controls
@@ -293,6 +296,7 @@ class PipelineTrace:
     evidences: list[RelationEvidence] = field(default_factory=list)
     verifications: list[ClaimVerification] = field(default_factory=list)
     global_evpv_reliability: float = 1.0
+    global_evpv_gate_alpha: float = 1.0
     intervened: bool = False
     conflict_claim_ids: list[str] = field(default_factory=list)
     reobservations: list[ReobservationResult] = field(default_factory=list)

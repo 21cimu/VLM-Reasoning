@@ -20,7 +20,7 @@ from .hsgg_evidence import (
     OnDemandHSGGBuilder,
     VLMBackend,
 )
-from .local_evpv import verify_all_claims
+from .local_evpv import compute_evpv_gate, verify_all_claims
 from .schemas import (
     PipelineConfig,
     PipelineTrace,
@@ -130,6 +130,9 @@ class HSGGEVPVPipeline:
             initial_pred_bbox_norm=initial.pred_bbox_norm,
             image_size=image.size,
         )
+        global_gate = compute_evpv_gate(
+            global_r, tau=self.config.evpv_gate_tau, beta=self.config.evpv_gate_beta
+        )
 
         # Conflict Gate: early exit when all verified claims are consistent
         flagged = select_claims_for_reobservation(verifications, global_r, self.config)
@@ -193,6 +196,7 @@ class HSGGEVPVPipeline:
             evidences=evidences,
             verifications=verifications,
             global_evpv_reliability=global_r,
+            global_evpv_gate_alpha=global_gate,
             intervened=intervened,
             conflict_claim_ids=conflict_ids,
             reobservations=reobservations,

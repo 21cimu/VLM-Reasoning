@@ -457,11 +457,17 @@ def run_worker(args: argparse.Namespace) -> None:
         )
         pipeline = HSGGEVPVPipeline(vlm=vlm, depth_backend=depth, config=cfg)
 
-        mode_flag = "a" if (args.resume and completed_preds) else "w"
+        # Rewrite valid completed records cleanly before appending so any truncated crash tail cannot fuse.
         with (
-            traces_path.open(mode_flag, encoding="utf-8") as trace_stream,
-            preds_jsonl_path.open(mode_flag, encoding="utf-8") as pred_stream,
+            traces_path.open("w", encoding="utf-8") as trace_stream,
+            preds_jsonl_path.open("w", encoding="utf-8") as pred_stream,
         ):
+            for qid, t_obj in completed_traces.items():
+                trace_stream.write(json.dumps(t_obj, ensure_ascii=False) + "\n")
+                pred_stream.write(json.dumps(completed_preds[qid], ensure_ascii=False) + "\n")
+            trace_stream.flush()
+            pred_stream.flush()
+
             done_count = len(completed_preds)
             for row in pending_rows:
                 q = SpatialQuestion.from_row(row)

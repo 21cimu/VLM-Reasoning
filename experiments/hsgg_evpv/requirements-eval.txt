@@ -1,5 +1,5 @@
-torch==2.8.0
-torchvision==0.23.0
+# PyTorch + CUDA 12.8 wheels are installed separately by run.sh so reusing an existing
+# multihopspatial/.venv (torch==2.8.0+cu128) is never overwritten from PyPI.
 transformers==4.57.0
 accelerate==1.6.0
 huggingface_hub==0.36.2

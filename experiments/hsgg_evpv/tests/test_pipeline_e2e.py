@@ -319,3 +319,114 @@ def test_ablation_baseline_only_skips_hsgg_and_revision() -> None:
     assert trace.vlm_calls == 1
     assert trace.intervened is False
     assert trace.final_mcq_correct is True
+
+
+def test_bhep_two_level_hierarchy_and_superlative_candidate_context() -> None:
+    q = SpatialQuestion.from_row(
+        {
+            "id": 77,
+            "image_path": "bhep_sup.jpg",
+            "view": "exo",
+            "hop": "2hop",
+            "question": (
+                "Which object is farthest from the person wearing white? "
+                "<choice>(a) lamp, (b) kettle, (c) mug, (d) book</choice>"
+            ),
+            "answer": "(b) kettle",
+            "bbox": [32.0, 192.0, 96.0, 96.0],  # norm [0.05, 0.40, 0.20, 0.60]
+        }
+    )
+
+    def gen(_img: Image.Image | None, prompt: str) -> str:
+        if "Locate every visible instance" in prompt:
+            return json.dumps(
+                {
+                    "entities": [
+                        {"label": "person wearing white", "instances": [{"bbox": [750, 200, 920, 820], "confidence": 0.95}]},
+                        {"label": "lamp", "instances": [{"bbox": [450, 200, 540, 700], "confidence": 0.90}]},
+                        {"label": "kettle", "instances": [{"bbox": [50, 400, 200, 600], "confidence": 0.93}]},
+                        {"label": "mug", "instances": [{"bbox": [550, 450, 620, 560], "confidence": 0.90}]},
+                        {"label": "book", "instances": [{"bbox": [600, 500, 700, 620], "confidence": 0.90}]},
+                    ]
+                }
+            )
+        if "List up to 3 salient constituent parts" in prompt:
+            return json.dumps(
+                {
+                    "parts": [
+                        {"label": "white shirt", "bbox": [150, 200, 850, 650], "attributes": ["white", "short-sleeved"]}
+                    ],
+                    "parent_attributes": ["standing"],
+                }
+            )
+        if "targeted LOCAL visual re-observation" in prompt:
+            return json.dumps(
+                {
+                    "verified_fact": "Kettle [C2] is clearly farthest from the person wearing white.",
+                    "verified_predicate": "farthest_from",
+                    "verified_target_label": "kettle",
+                    "verified_target_tag": "C2",
+                    "confidence": 0.96,
+                }
+            )
+        if "Revise ONLY the conflicting reasoning step" in prompt:
+            return json.dumps(
+                {
+                    "revised_reasoning": "Kettle at [50, 400, 200, 600] is farthest.",
+                    "answer": "(b) kettle",
+                    "bounding_box": [50, 400, 200, 600],
+                }
+            )
+        return json.dumps(
+            {
+                "reasoning_steps": [
+                    {
+                        "step_text": "The lamp is farthest from the person wearing white.",
+                        "visual_dependency": {
+                            "type": "relation",
+                            "subject": "lamp",
+                            "predicate": "farthest_from",
+                            "object": "person wearing white",
+                            "view": "exo",
+                        },
+                    }
+                ],
+                "answer": "(a) lamp",
+                "bounding_box": [450, 200, 540, 700],
+            }
+        )
+
+    def logits(image: Image.Image | None, prompt: str, letters: Sequence[str]) -> dict[str, float]:
+        if image is not None:
+            return {ltr: (2.4 if ltr == "C" else -0.8) for ltr in letters}
+        return {ltr: (1.6 if ltr == "B" else 0.0) for ltr in letters}
+
+    mock = MockVLMBackend(gen, logits)
+    depth = MockDepthBackend(
+        default_depth=0.5,
+        box_depths=[
+            ([0.75, 0.20, 0.92, 0.82], 0.25),
+            ([0.45, 0.20, 0.54, 0.70], 0.40),
+            ([0.05, 0.40, 0.20, 0.60], 0.88),
+        ],
+    )
+    pipe = HSGGEVPVPipeline(mock, depth_backend=depth, config=make_ablation_config("full"))
+    trace = pipe.run_one(q, _blank_image())
+
+    # 1. Verify genuine Level-2 BHEP child node with parent_id & bottom-up parent attributes.
+    assert "white shirt" in trace.entities
+    child = trace.entities["white shirt"][0]
+    parent = trace.entities["person wearing white"][0]
+    assert child.level == 2
+    assert child.parent_id == parent.node_id
+    assert any("white shirt" in attr for attr in parent.attributes)
+    assert any("standing" in attr for attr in parent.attributes)
+
+    # 2. Verify superlative GG-CRD prompts included competing candidates [C1..] in both Expert and Amateur.
+    assert any("Green boxes [C1..]" in call["prompt"] for call in mock.logit_calls if call["has_image"])
+    assert any("Candidate [C1]" in call["prompt"] for call in mock.logit_calls if not call["has_image"])
+
+    # 3. Verify repair succeeded.
+    assert trace.intervened is True
+    assert trace.final_mcq_correct is True
+    assert trace.final_iou is not None and trace.final_iou >= 0.95

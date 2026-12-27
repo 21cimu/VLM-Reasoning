@@ -26,9 +26,13 @@ class QwenVLBackend:
         torch_dtype = getattr(torch, dtype_name, torch.bfloat16)
         if not torch.cuda.is_available():
             torch_dtype = torch.float32
-            device_map = "cpu"
+            effective_device_map: Any = "cpu"
+        elif device_map == "auto" and torch.cuda.device_count() == 1:
+            effective_device_map = {"": 0}
+        else:
+            effective_device_map = device_map
 
-        kwargs: dict[str, Any] = {"device_map": device_map}
+        kwargs: dict[str, Any] = {"device_map": effective_device_map}
         if use_flash_attention and torch.cuda.is_available():
             kwargs["attn_implementation"] = "flash_attention_2"
 
@@ -87,6 +91,9 @@ class QwenVLBackend:
                 **inputs,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
             )
         trimmed = generated[:, input_len:]
         decoded = self.processor.batch_decode(

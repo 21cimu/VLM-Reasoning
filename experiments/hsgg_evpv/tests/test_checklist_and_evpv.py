@@ -5,9 +5,16 @@ from __future__ import annotations
 import json
 
 from hsgg_evpv.checklist import parse_initial_reasoning
-from hsgg_evpv.local_evpv import compute_global_evpv_reliability, verify_all_claims
+from hsgg_evpv.corrector import select_claims_for_reobservation
+from hsgg_evpv.local_evpv import (
+    compute_evpv_gate,
+    compute_global_evpv_reliability,
+    verify_all_claims,
+    verify_claim_with_evidence,
+)
 from hsgg_evpv.metrics import evaluate_relprm_sensitivity
 from hsgg_evpv.schemas import (
+    ClaimVerification,
     ContrastiveRelationScore,
     EntityNode,
     PairGeometryEvidence,
@@ -206,3 +213,43 @@ def test_local_evpv_isolates_conflicting_claim_without_contaminating_valid_claim
     sens = evaluate_relprm_sensitivity(c2, clean_ev2, ev2, PipelineConfig())
     assert sens["flipped_to_conflict"] is True
     assert sens["delta_p"] < -0.50
+
+
+def test_local_evpv_catches_3hop_conflict_that_global_evpv_misses() -> None:
+    v1 = ClaimVerification(
+        claim_id="c1", step_index=1, predicate="has_attribute",
+        p_entity=0.95, p_geom=None, p_crd=0.95, reliability_p=0.95,
+        local_gate_alpha=compute_evpv_gate(0.95), status="SUPPORTED",
+    )
+    v2 = ClaimVerification(
+        claim_id="c2", step_index=2, predicate="on_left_side",
+        p_entity=0.95, p_geom=0.95, p_crd=0.95, reliability_p=0.95,
+        local_gate_alpha=compute_evpv_gate(0.95), status="SUPPORTED",
+    )
+    v3 = ClaimVerification(
+        claim_id="c3", step_index=3, predicate="farthest_from",
+        p_entity=0.90, p_geom=0.20, p_crd=0.20, reliability_p=0.30,
+        local_gate_alpha=compute_evpv_gate(0.30), status="CONFLICT",
+        conflict_type="superlative_conflict",
+    )
+    global_r = compute_global_evpv_reliability([v1, v2, v3])
+    # (0.95 * 0.95 * 0.30)^(1/3) ~= 0.647 > 0.45 -> global EVPV misses the local failure!
+    assert global_r > 0.60
+    assert compute_evpv_gate(global_r) > 0.80
+    assert v3.local_gate_alpha < 0.15
+
+    cfg_global = PipelineConfig(verification_mode="global")
+    cfg_local = PipelineConfig(verification_mode="local")
+    assert select_claims_for_reobservation([v1, v2, v3], global_r, cfg_global) == []
+    flagged_local = select_claims_for_reobservation([v1, v2, v3], global_r, cfg_local)
+    assert [c.claim_id for c in flagged_local] == ["c3"]
+
+    # EVPV Appendix B.1 neutral safeguard for unclassifiable predicates
+    vague = VisualDependencyClaim(
+        claim_id="c_vague", step_index=4, claim_type="relation",
+        subject="obj", predicate="related_to", obj=None,
+    )
+    ver_vague = verify_claim_with_evidence(vague, RelationEvidence(claim_id="c_vague"), cfg_local)
+    assert ver_vague.reliability_p == 0.5
+    assert ver_vague.local_gate_alpha == 0.5
+    assert ver_vague.status == "UNCERTAIN"

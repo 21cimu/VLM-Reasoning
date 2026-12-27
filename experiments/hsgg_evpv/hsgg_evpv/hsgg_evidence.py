@@ -18,6 +18,7 @@ from .geometry import (
     box_center,
     clamp_box_norm,
     compute_3d_proxy_distance,
+    compute_depth_range,
     compute_gg_crd,
     compute_iou,
     evaluate_spatial_geometry,
@@ -408,7 +409,7 @@ class OnDemandHSGGBuilder:
             "(A) Yes, clearly matches the attribute\n"
             "(B) No, contradicts or lacks the attribute\n"
             "(C) Unclear / occluded\n"
-            "Answer with a single letter (A, B, or C):"
+            "Answer with a single uppercase letter (A, B, or C) only, with no parentheses or extra text:"
         )
         logits = self.vlm.score_option_logits(patch, prompt, ["A", "B", "C"])
         self.vlm_calls += 1
@@ -427,6 +428,108 @@ class OnDemandHSGGBuilder:
             return round(1.0 - no_p, 4)
         return round(0.5 * yes_p + 0.25, 4)
 
+    def _expand_bhep_hierarchy(
+        self,
+        image: Image.Image,
+        parent: EntityNode,
+        depth_map: Any,
+        next_node_id: int,
+    ) -> list[EntityNode]:
+        """HSGG BHEP Eq. (1)-(2): Top-down sub-part expansion + bottom-up attribute propagation."""
+        if self.config.bhep_max_depth < 2 or not self.config.enable_bhep_attributes:
+            return []
+        roi = union_box([parent.bbox_norm], pad=0.06)
+        patch = crop_normalized_region(image, roi)
+        prompt = (
+            f"Inspect this cropped view of '{parent.label}'.\n"
+            "List up to 3 salient constituent parts or held/worn sub-objects (e.g., clothing, glasses, bowl, handle) "
+            "with their bounding boxes in [0, 1000] crop coordinates and concise visual attributes.\n"
+            "Return ONLY a valid JSON object:\n"
+            '{"parts": [{"label": "part name", "bbox": [x1, y1, x2, y2], "attributes": ["color/shape"]}], '
+            '"parent_attributes": ["concise visual attribute"]}\n'
+        )
+        raw = self.vlm.generate(patch, prompt, max_new_tokens=256)
+        self.vlm_calls += 1
+        payload = extract_json_object(raw) or {}
+
+        rx1, ry1, rx2, ry2 = roi
+        rw = max(rx2 - rx1, 1e-6)
+        rh = max(ry2 - ry1, 1e-6)
+        children: list[EntityNode] = []
+        raw_parts = payload.get("parts") if isinstance(payload.get("parts"), list) else []
+
+        for part in raw_parts[:3]:
+            if not isinstance(part, dict):
+                continue
+            plabel = str(part.get("label", "")).strip()
+            pbox = part.get("bbox")
+            if not plabel or not (isinstance(pbox, list) and len(pbox) == 4):
+                continue
+            local_norm = qwen1000_to_norm_xyxy(pbox)
+            # Project child box from cropped ROI coordinates back into full-image normalized space.
+            full_box = clamp_box_norm(
+                [
+                    rx1 + local_norm[0] * rw,
+                    ry1 + local_norm[1] * rh,
+                    rx1 + local_norm[2] * rw,
+                    ry1 + local_norm[3] * rh,
+                ]
+            )
+            pattrs = part.get("attributes") or []
+            if isinstance(pattrs, str):
+                pattrs = [pattrs]
+            pattrs_clean = [str(a).strip() for a in pattrs if str(a).strip()]
+            z_med, z_iqr = extract_box_depth_stats(depth_map, full_box)
+            child = EntityNode(
+                node_id=f"e{next_node_id + len(children)}",
+                label=plabel,
+                bbox_norm=full_box,
+                depth_median=round(z_med, 5) if z_med is not None else parent.depth_median,
+                depth_iqr=round(z_iqr, 5) if z_iqr is not None else None,
+                level=parent.level + 1,
+                parent_id=parent.node_id,
+                attributes=pattrs_clean,
+                confidence=round(min(0.95, parent.confidence), 4),
+                source="bhep_top_down",
+            )
+            children.append(child)
+
+        # Bottom-Up Attribute Reasoning (HSGG Eq. 2): propagate leaf/child attributes upward to parent.
+        propagated: list[str] = []
+        raw_parent_attrs = payload.get("parent_attributes")
+        if isinstance(raw_parent_attrs, list):
+            propagated.extend(str(a).strip() for a in raw_parent_attrs if str(a).strip())
+        for child in children:
+            attr_desc = f"{child.label}: {', '.join(child.attributes)}" if child.attributes else child.label
+            propagated.append(attr_desc)
+        existing_lower = {a.lower() for a in parent.attributes}
+        for attr in propagated:
+            if attr.lower() not in existing_lower:
+                parent.attributes.append(attr)
+                existing_lower.add(attr.lower())
+        return children
+
+    def _needs_bhep_expansion(
+        self,
+        node: EntityNode,
+        claims: Sequence[VisualDependencyClaim],
+    ) -> bool:
+        if self.config.bhep_max_depth < 2 or not self.config.enable_bhep_attributes:
+            return False
+        if node.is_ambiguous_multi_instance:
+            return True
+        lbl_low = node.label.lower()
+        composite_cues = ("wearing", "holding", "with ", " in ", "carrying", "sitting", "standing")
+        if any(cue in lbl_low for cue in composite_cues):
+            return True
+        for c in claims:
+            if _normalize_label_key(c.subject) == _normalize_label_key(node.label) and c.claim_type in {
+                "attribute",
+                "perspective",
+            }:
+                return True
+        return False
+
     def _estimate_ego_heading(
         self,
         image: Image.Image,
@@ -444,17 +547,21 @@ class OnDemandHSGGBuilder:
             f"Look closely at the cropped person/object '{anchor_node.label}'.\n"
             "Which direction is this person/object facing?\n"
             f"{options_block}\n"
-            "Answer with a single letter (A, B, C, or D):"
+            "Answer with a single uppercase letter (A, B, C, or D) only, with no parentheses or extra text:"
         )
         amateur_prompt = (
             f"Based ONLY on coarse box coordinates {norm_xyxy_to_qwen1000(anchor_node.bbox_norm)} "
             f"and depth {anchor_node.depth_median} (without seeing the image), guess which direction "
             f"'{anchor_node.label}' is facing:\n{options_block}\n"
-            "Answer with a single letter (A, B, C, or D):"
+            "Answer with a single uppercase letter (A, B, C, or D) only, with no parentheses or extra text:"
         )
         ex_raw = self.vlm.score_option_logits(patch, expert_prompt, letters)
-        am_raw = self.vlm.score_option_logits(None, amateur_prompt, letters)
-        self.vlm_calls += 2
+        self.vlm_calls += 1
+        if self.config.enable_gg_crd:
+            am_raw = self.vlm.score_option_logits(None, amateur_prompt, letters)
+            self.vlm_calls += 1
+        else:
+            am_raw = {l: 0.0 for l in letters}
 
         ex_logits = {letter_to_pred[l]: ex_raw.get(l, 0.0) for l in letters}
         am_logits = {letter_to_pred[l]: am_raw.get(l, 0.0) for l in letters}
@@ -475,6 +582,7 @@ class OnDemandHSGGBuilder:
         subj_node: EntityNode,
         obj_node: EntityNode | None,
         ego_heading: str | None = None,
+        competing_nodes: Sequence[EntityNode] = (),
     ) -> ContrastiveRelationScore:
         """Run HSGG GG-CRD contrasting Expert (localized visual crop) vs Amateur (geometry only)."""
         candidates = get_contrast_predicates(claim.predicate)
@@ -494,51 +602,71 @@ class OnDemandHSGGBuilder:
             else "from the camera/image viewpoint"
         )
 
+        # Include competing candidates in ROI & geometry context for superlative predicates.
+        extra_boxes: list[tuple[str, list[float], tuple[int, int, int]]] = []
+        extra_geom_lines: list[str] = []
+        seen_ids = {subj_node.node_id} | ({obj_node.node_id} if obj_node is not None else set())
+        if claimed in {"closest_to", "farthest_from", "highest", "lowest"}:
+            c_idx = 0
+            for cnode in competing_nodes:
+                if cnode.node_id in seen_ids:
+                    continue
+                seen_ids.add(cnode.node_id)
+                c_idx += 1
+                extra_boxes.append((f"C{c_idx}: {cnode.label[:14]}", cnode.bbox_norm, (22, 163, 74)))
+                extra_geom_lines.append(
+                    f"Candidate [C{c_idx}] '{cnode.label}': bbox={norm_xyxy_to_qwen1000(cnode.bbox_norm)}, "
+                    f"relative_depth={cnode.depth_median}."
+                )
+
+        comp_note = (
+            "\nGreen boxes [C1..] mark competing candidate objects for comparison."
+            if extra_boxes
+            else ""
+        )
+        extra_geom_block = ("\n" + "\n".join(extra_geom_lines) + "\n") if extra_geom_lines else ""
+
         if obj_node is not None:
-            roi = union_box([subj_node.bbox_norm, obj_node.bbox_norm], pad=self.config.roi_padding)
-            expert_img = draw_labeled_boxes_on_crop(
-                image,
-                roi,
-                [
-                    (f"S: {subj_node.label[:18]}", subj_node.bbox_norm, (220, 38, 38)),
-                    (f"O: {obj_node.label[:18]}", obj_node.bbox_norm, (37, 99, 235)),
-                ],
-            )
+            all_roi_boxes = [subj_node.bbox_norm, obj_node.bbox_norm] + [b for _, b, _ in extra_boxes]
+            roi = union_box(all_roi_boxes, pad=self.config.roi_padding)
+            labeled = [
+                (f"S: {subj_node.label[:18]}", subj_node.bbox_norm, (220, 38, 38)),
+                (f"O: {obj_node.label[:18]}", obj_node.bbox_norm, (37, 99, 235)),
+            ] + extra_boxes
+            expert_img = draw_labeled_boxes_on_crop(image, roi, labeled)
             relation_question = (
-                f"In this cropped region, red box [S] is '{subj_node.label}' and blue box [O] is '{obj_node.label}'.\n"
+                f"In this cropped region, red box [S] is '{subj_node.label}' and blue box [O] is '{obj_node.label}'.{comp_note}\n"
                 f"Evaluated {view_desc}, what is the spatial relation of [S] relative to [O]?\n"
                 f"{options_block}\n"
-                f"Answer with a single letter ({', '.join(letters)}):"
+                f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
             amateur_geom = (
                 f"Subject [S] '{subj_node.label}': bbox={norm_xyxy_to_qwen1000(subj_node.bbox_norm)}, "
                 f"relative_depth={subj_node.depth_median}.\n"
                 f"Object [O] '{obj_node.label}': bbox={norm_xyxy_to_qwen1000(obj_node.bbox_norm)}, "
                 f"relative_depth={obj_node.depth_median}.\n"
+                f"{extra_geom_block}"
             )
             amateur_prompt = (
                 "Without seeing the image pixels, predict the spatial relation of [S] relative to [O] "
                 f"{view_desc} based ONLY on coarse bounding-box geometry and linguistic priors:\n"
                 f"{amateur_geom}{options_block}\n"
-                f"Answer with a single letter ({', '.join(letters)}):"
+                f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
         else:
-            expert_img = draw_labeled_boxes_on_crop(
-                image,
-                [0.0, 0.0, 1.0, 1.0],
-                [(f"S: {subj_node.label[:18]}", subj_node.bbox_norm, (220, 38, 38))],
-            )
+            labeled = [(f"S: {subj_node.label[:18]}", subj_node.bbox_norm, (220, 38, 38))] + extra_boxes
+            expert_img = draw_labeled_boxes_on_crop(image, [0.0, 0.0, 1.0, 1.0], labeled)
             relation_question = (
-                f"Red box [S] highlights '{subj_node.label}'.\n"
+                f"Red box [S] highlights '{subj_node.label}'.{comp_note}\n"
                 f"Evaluated {view_desc}, which spatial position best describes [S]?\n"
                 f"{options_block}\n"
-                f"Answer with a single letter ({', '.join(letters)}):"
+                f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
             amateur_prompt = (
                 "Without seeing the image pixels, predict the position of [S] based ONLY on "
                 f"label '{subj_node.label}' and coarse box {norm_xyxy_to_qwen1000(subj_node.bbox_norm)}:\n"
-                f"{options_block}\n"
-                f"Answer with a single letter ({', '.join(letters)}):"
+                f"{extra_geom_block}{options_block}\n"
+                f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
 
         ex_raw = self.vlm.score_option_logits(expert_img, relation_question, letters)
@@ -637,10 +765,30 @@ class OnDemandHSGGBuilder:
         initial: InitialReasoningOutput,
     ) -> tuple[dict[str, list[EntityNode]], list[RelationEvidence]]:
         """Build complete on-demand HSGG visual evidence for every EVPV claim."""
-        entities, _ = self.build_entities(image, question, initial)
+        entities, depth_map = self.build_entities(image, question, initial)
+        delta_z = compute_depth_range(depth_map)
         evidences: list[RelationEvidence] = []
         cached_ego_heading: str | None = None
         cached_ego_crd: ContrastiveRelationScore | None = None
+
+        # On-demand BHEP Level-1 -> Level-2 part expansion & bottom-up attribute propagation (capped at 2 parents).
+        child_by_parent: dict[str, list[EntityNode]] = {}
+        expanded_count = 0
+        next_child_idx = sum(len(v) for v in entities.values()) + 1
+        for nodes in list(entities.values()):
+            for node in nodes:
+                if expanded_count >= 2:
+                    break
+                if self._needs_bhep_expansion(node, initial.claims):
+                    children = self._expand_bhep_hierarchy(image, node, depth_map, next_child_idx)
+                    if children:
+                        child_by_parent[node.node_id] = children
+                        next_child_idx += len(children)
+                        for ch in children:
+                            entities.setdefault(_normalize_label_key(ch.label), []).append(ch)
+                    expanded_count += 1
+            if expanded_count >= 2:
+                break
 
         # Pre-estimate anchor heading once if this is an Ego-centric question.
         ego_anchors = [c.ref_anchor for c in initial.claims if c.view == "ego" and c.ref_anchor]
@@ -670,14 +818,22 @@ class OnDemandHSGGBuilder:
                 obj_node = anchor_node
 
             cand_map: dict[str, list[EntityNode]] = {}
+            competing_nodes: list[EntityNode] = []
             for cand in claim.candidates:
-                cand_map[cand] = _lookup_nodes(entities, cand)
+                c_nodes = _lookup_nodes(entities, cand)
+                cand_map[cand] = c_nodes
+                if c_nodes:
+                    competing_nodes.append(c_nodes[0])
 
             geometry: PairGeometryEvidence | None = None
             gg_crd: ContrastiveRelationScore | None = None
             attr_support: float | None = None
             superlative_ranking: list[dict[str, Any]] = []
             subgraph_triplets: list[list[str]] = []
+
+            if subj_node is not None:
+                for ch in child_by_parent.get(subj_node.node_id, []):
+                    subgraph_triplets.append([subj_node.label, "has_part", ch.label])
 
             if claim.predicate == "facing" and subj_node is not None:
                 heading = cached_ego_heading
@@ -721,6 +877,7 @@ class OnDemandHSGGBuilder:
                         view=claim.view,
                         ego_heading=cached_ego_heading,
                         image_size=image.size,
+                        delta_z=delta_z,
                         tau=self.config.garf_tau,
                     )
 
@@ -740,6 +897,7 @@ class OnDemandHSGGBuilder:
                     subj_node=subj_node,
                     obj_node=obj_node,
                     ego_heading=cached_ego_heading,
+                    competing_nodes=competing_nodes,
                 )
                 subgraph_triplets.append(
                     [

@@ -48,16 +48,20 @@ checkout="${VLM_REPO_DIR:-$VLM_ROOT_DIR/repo}"
 mkdir -p "$(dirname -- "$checkout")"
 
 if [[ -e "$checkout/.git" ]]; then
-  if [[ "$(git -C "$checkout" remote get-url origin)" != "$remote" ||
-        "$(git -C "$checkout" branch --show-current)" != "$branch" ]]; then
-    printf 'Expected a %s checkout of %s at %s\n' "$branch" "$remote" "$checkout" >&2
+  if [[ "$(git -C "$checkout" remote get-url origin)" != "$remote" ]]; then
+    printf 'Expected origin %s at %s\n' "$remote" "$checkout" >&2
     exit 1
   fi
   git -C "$checkout" diff --quiet HEAD -- || {
     printf 'Tracked files have local changes in %s\n' "$checkout" >&2
     exit 1
   }
-  git -C "$checkout" pull --ff-only origin "$branch"
+  git -C "$checkout" fetch origin "$branch"
+  if [[ "$(git -C "$checkout" branch --show-current)" != "$branch" ]]; then
+    git -C "$checkout" checkout -B "$branch" "origin/$branch"
+  else
+    git -C "$checkout" pull --ff-only origin "$branch"
+  fi
 else
   git clone --branch "$branch" "$remote" "$checkout"
 fi
