@@ -514,10 +514,10 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
     assert child.parent_id == parent.node_id
     assert any("white shirt" in attr for attr in parent.attributes)
 
-    # 2. Verify Expert has competing candidates [C1..] AND pure geometric Amateur has NO coordinates/depth!
+    # 2. Verify Expert has competing candidates [C1..] AND degraded-2D Amateur has 2D bbox WITHOUT relative_depth!
     assert any("Green boxes [C1..]" in call["prompt"] for call in mock.logit_calls if call["has_image"])
     am_prompts = [call["prompt"] for call in mock.logit_calls if not call["has_image"]]
-    assert am_prompts and all("bbox=" not in p and "relative_depth=" not in p for p in am_prompts)
+    assert am_prompts and all("bbox=" in p and "relative_depth=" not in p for p in am_prompts)
 
     # 3. Verify repair succeeded.
     assert trace.intervened is True

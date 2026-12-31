@@ -208,6 +208,29 @@ def stable_softmax(logits: dict[str, float]) -> dict[str, float]:
     return {k: v / total for k, v in exps.items()}
 
 
+def _calibrate_logit_scales(
+    expert_logits: dict[str, float],
+    amateur_logits: dict[str, float],
+    candidates: Sequence[str],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Center logits and cap Amateur std to Expert std so sharp text logits cannot drown visual logits."""
+    ex_vals = [expert_logits.get(k, 0.0) for k in candidates]
+    am_vals = [amateur_logits.get(k, 0.0) for k in candidates]
+    n = max(len(candidates), 1)
+    ex_mean = sum(ex_vals) / n
+    am_mean = sum(am_vals) / n
+    ex_centered = {k: expert_logits.get(k, 0.0) - ex_mean for k in candidates}
+    am_centered = {k: amateur_logits.get(k, 0.0) - am_mean for k in candidates}
+
+    ex_std = math.sqrt(sum(v * v for v in ex_centered.values()) / n)
+    am_std = math.sqrt(sum(v * v for v in am_centered.values()) / n)
+    scale_ex = max(ex_std, 1.0)
+    scale_am = max(am_std, scale_ex)
+    ratio = scale_ex / scale_am  # <= 1.0: dampens overconfident Amateur, never amplifies flat noise
+    am_cal = {k: v * ratio for k, v in am_centered.items()}
+    return ex_centered, am_cal
+
+
 def compute_gg_crd(
     claimed_predicate: str,
     expert_logits: dict[str, float],
@@ -217,26 +240,41 @@ def compute_gg_crd(
     antonym_predicate: str | None = None,
     enabled: bool = True,
 ) -> ContrastiveRelationScore:
-    """Compute HSGG Geometry-Grounded Contrastive Relation Decoding (Eq. 8-9).
+    """Scale-calibrated, agreement-gated HSGG Contrastive Relation Decoding (Eq. 8-9).
 
-    V_apc = {y | P_ex(y) >= beta * max P_ex}
-    L_crd(y) = L_ex(y) + alpha * (L_ex(y) - L_am(y)) for y in V_apc else -inf
+    1) Calibrates Amateur logit scale to <= Expert scale (prevents text-only scale blow-up).
+    2) Agreement-gated adaptive weight alpha_eff:
+       - If argmax(P_ex) != argmax(P_am): alpha_eff = alpha (full contrast on disagreement).
+       - If argmax(P_ex) == argmax(P_am): alpha_eff = alpha * (1 - ex_margin) * TV(P_ex, P_am),
+         so confident agreement is never inverted into its antonym while uncertain prior bias is still suppressed.
+    3) V_apc = {y | P_ex(y) >= beta * max P_ex}, L_crd = L_ex_cal + alpha_eff * (L_ex_cal - L_am_cal).
     """
     candidates = list(expert_logits.keys())
     p_ex = stable_softmax(expert_logits)
     p_am = stable_softmax({k: amateur_logits.get(k, 0.0) for k in candidates})
+    effective_alpha = 0.0
 
-    if not enabled:
+    if not enabled or alpha <= 0.0 or len(candidates) <= 1:
         p_crd = dict(p_ex)
     else:
+        top_ex = max(candidates, key=lambda k: p_ex.get(k, 0.0))
+        top_am = max(candidates, key=lambda k: p_am.get(k, 0.0))
+        if top_ex != top_am:
+            effective_alpha = float(alpha)
+        else:
+            sorted_ex = sorted(p_ex.values(), reverse=True)
+            ex_margin = (sorted_ex[0] - sorted_ex[1]) if len(sorted_ex) >= 2 else 1.0
+            ex_uncertainty = max(0.0, min(1.0, 1.0 - ex_margin))
+            tv_dist = 0.5 * sum(abs(p_ex.get(k, 0.0) - p_am.get(k, 0.0)) for k in candidates)
+            effective_alpha = float(alpha) * ex_uncertainty * tv_dist
+
+        ex_cal, am_cal = _calibrate_logit_scales(expert_logits, amateur_logits, candidates)
         max_p_ex = max(p_ex.values()) if p_ex else 0.0
         threshold = beta * max_p_ex
         crd_logits: dict[str, float] = {}
         for k in candidates:
             if p_ex.get(k, 0.0) >= threshold:
-                l_ex = expert_logits[k]
-                l_am = amateur_logits.get(k, 0.0)
-                crd_logits[k] = l_ex + alpha * (l_ex - l_am)
+                crd_logits[k] = ex_cal[k] + effective_alpha * (ex_cal[k] - am_cal[k])
             else:
                 crd_logits[k] = float("-inf")
         p_crd = stable_softmax(crd_logits)
@@ -259,6 +297,7 @@ def compute_gg_crd(
         amateur_claimed_prob=round(amateur_claimed, 5),
         hallucination_gap=round(amateur_claimed - claimed_prob, 5),
         antonym_prob=round(antonym_prob, 5),
+        effective_alpha=round(effective_alpha, 5),
         enabled=enabled,
     )
 

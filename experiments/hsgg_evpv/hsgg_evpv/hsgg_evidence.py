@@ -609,6 +609,7 @@ class OnDemandHSGGBuilder:
         # Include competing candidates in ROI & geometry context for superlative predicates.
         extra_boxes: list[tuple[str, list[float], tuple[int, int, int]]] = []
         extra_geom_lines: list[str] = []
+        extra_geom_2d_lines: list[str] = []
         seen_ids = {subj_node.node_id} | ({obj_node.node_id} if obj_node is not None else set())
         if claimed in {"closest_to", "farthest_from", "highest", "lowest"}:
             c_idx = 0
@@ -622,6 +623,9 @@ class OnDemandHSGGBuilder:
                     f"Candidate [C{c_idx}] '{cnode.label}': bbox={norm_xyxy_to_qwen1000(cnode.bbox_norm)}, "
                     f"relative_depth={cnode.depth_median}."
                 )
+                extra_geom_2d_lines.append(
+                    f"Candidate [C{c_idx}] '{cnode.label}': bbox={norm_xyxy_to_qwen1000(cnode.bbox_norm)}."
+                )
 
         comp_note = (
             "\nGreen boxes [C1..] mark competing candidate objects for comparison."
@@ -629,6 +633,7 @@ class OnDemandHSGGBuilder:
             else ""
         )
         extra_geom_block = ("\n" + "\n".join(extra_geom_lines) + "\n") if extra_geom_lines else ""
+        extra_geom_2d_block = ("\n" + "\n".join(extra_geom_2d_lines) + "\n") if extra_geom_2d_lines else ""
 
         is_geom_pred = is_geometric_predicate(claimed)
         effective_alpha = self.config.geometric_crd_alpha if is_geom_pred else self.config.crd_alpha
@@ -648,12 +653,17 @@ class OnDemandHSGGBuilder:
                 f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
             if is_geom_pred:
-                # For pure geometric/metric predicates, exact boxes+depth encode the true answer;
-                # Amateur must ONLY use object-name linguistic priors so CRD never cancels true geometry.
+                # Degraded-2D Amateur: withholds depth & ego orientation to model flat-2D / unflipped shortcuts,
+                # paired with scale-calibrated agreement-gated alpha_eff so true agreement is never inverted.
+                amateur_geom_2d = (
+                    f"Subject [S] '{subj_node.label}': bbox={norm_xyxy_to_qwen1000(subj_node.bbox_norm)}.\n"
+                    f"Object [O] '{obj_node.label}': bbox={norm_xyxy_to_qwen1000(obj_node.bbox_norm)}.\n"
+                    f"{extra_geom_2d_block}"
+                )
                 amateur_prompt = (
-                    f"Without seeing the image or any coordinates, guess purely from typical object names "
-                    f"what spatial relation '{subj_node.label}' has relative to '{obj_node.label}':\n"
-                    f"{options_block}\n"
+                    "Without seeing the image, depth, or person orientation, guess the spatial relation "
+                    "of [S] relative to [O] from coarse 2D boxes and object names alone:\n"
+                    f"{amateur_geom_2d}{options_block}\n"
                     f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
                 )
             else:
@@ -681,9 +691,9 @@ class OnDemandHSGGBuilder:
             )
             if is_geom_pred:
                 amateur_prompt = (
-                    f"Without seeing the image or any coordinates, guess purely from the object name "
-                    f"'{subj_node.label}' which position best describes it:\n"
-                    f"{options_block}\n"
+                    "Without seeing the image or depth, guess the position of [S] from coarse 2D box "
+                    f"{norm_xyxy_to_qwen1000(subj_node.bbox_norm)} and object name '{subj_node.label}':\n"
+                    f"{extra_geom_2d_block}{options_block}\n"
                     f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
                 )
             else:

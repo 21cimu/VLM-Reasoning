@@ -193,6 +193,7 @@ class ContrastiveRelationScore:
     amateur_claimed_prob: float
     hallucination_gap: float
     antonym_prob: float = 0.0
+    effective_alpha: float = 0.0
     enabled: bool = True
 
 
@@ -254,7 +255,7 @@ class PipelineConfig:
     # HSGG hyper-parameters (defaults from HSGG paper Appendix A)
     garf_tau: float = 0.3
     crd_alpha: float = 1.0
-    geometric_crd_alpha: float = 0.3  # Mild language-only contrast on pure geometric predicates
+    geometric_crd_alpha: float = 0.5  # Base weight for degraded-2D adaptive contrast on geometric predicates
     crd_beta: float = 0.1
     bhep_max_depth: int = 2  # On-demand root + attribute/part level
 

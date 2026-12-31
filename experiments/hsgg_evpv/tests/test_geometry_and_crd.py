@@ -122,3 +122,37 @@ def test_extract_box_depth_stats_uses_inner_region() -> None:
     med, iqr = extract_box_depth_stats(grid, [0.2, 0.2, 0.8, 0.8], inner_ratio=0.6)
     assert med is not None and math.isclose(med, 0.20, abs_tol=1e-6)
     assert iqr is not None and iqr <= 0.05
+
+
+def test_gg_crd_scale_calibration_and_agreement_gating_prevents_inversion() -> None:
+    # Exact reproduction of id=4043 logit-scale blow-up:
+    # Expert confidently prefers 'farthest_from' (+2.0 vs +0.5), while text-only Amateur is
+    # overconfident in the SAME answer (+6.0 vs -3.0). Naive L_ex + a*(L_ex - L_am) inverted it;
+    # scale-calibrated agreement-gated GG-CRD must shrink alpha_eff and KEEP 'farthest_from'!
+    crd = compute_gg_crd(
+        claimed_predicate="farthest_from",
+        expert_logits={"farthest_from": 2.0, "closest_to": 0.5},
+        amateur_logits={"farthest_from": 6.0, "closest_to": -3.0},
+        alpha=1.0,
+        beta=0.1,
+        antonym_predicate="closest_to",
+        enabled=True,
+    )
+    assert crd.effective_alpha < 0.10
+    assert crd.best_predicate == "farthest_from"
+    assert crd.claimed_prob > 0.75
+    assert crd.antonym_prob < 0.25
+
+    # When Expert and Amateur DISAGREE, full alpha=1.0 contrast applies and reinforces Expert.
+    crd_disagree = compute_gg_crd(
+        claimed_predicate="left_of",
+        expert_logits={"left_of": 1.8, "right_of": 0.2},
+        amateur_logits={"left_of": -1.5, "right_of": 2.5},
+        alpha=1.0,
+        beta=0.1,
+        antonym_predicate="right_of",
+        enabled=True,
+    )
+    assert crd_disagree.effective_alpha == 1.0
+    assert crd_disagree.best_predicate == "left_of"
+    assert crd_disagree.claimed_prob > crd_disagree.expert_probs["left_of"]
