@@ -9,49 +9,28 @@
 
 ---
 
-## 一、推荐直接运行的 HSGG + EVPV 实验（拉取即可用）
+## 一、推荐直接运行的 HSGG + EVPV 实验（一条命令全自动跑完）
 
-在服务器任意工作目录（如 `/home/ubuntu/vLM-reasoning` 或数据盘目录）执行以下步骤即可。**所有环境建库、权重与数据集下载校验、离线推理、多卡分片、断点续跑与消融汇总表均由脚本自动完成。**
-
-### 1. 获取启动脚本
+在服务器任意工作目录（推荐 `tmux` 中）执行这一条命令即可。**自动完成环境配置、单测自检、权重与数据集下载校验、5 题冒烟门禁、200 题 6 组主消融、强基座对照，并在结束后自动生成总报告 `ALL_SUMMARY.md` 与可直接发回的 `.tar.gz` 压缩包：**
 
 ~~~bash
-mkdir -p /home/ubuntu/vLM-reasoning
-cd /home/ubuntu/vLM-reasoning
-export VLM_ROOT_DIR="$PWD"
-curl -fsSLo pull-and-run.sh https://raw.githubusercontent.com/21cimu/VLM-Reasoning/hsgg-evpv/pull-and-run.sh
+mkdir -p /home/ubuntu/vLM-reasoning && cd /home/ubuntu/vLM-reasoning && export VLM_ROOT_DIR="$PWD" && curl -fsSLo pull-and-run.sh https://raw.githubusercontent.com/21cimu/VLM-Reasoning/hsgg-evpv/pull-and-run.sh && bash pull-and-run.sh hsgg_evpv all
 ~~~
 
-*(该启动脚本已默认锁定 `hsgg-evpv` 分支，无需额外设置分支环境变量；若内网访问 HuggingFace 需代理/镜像，先设置 `HTTP_PROXY`/`HTTPS_PROXY` 或 `HF_ENDPOINT=https://hf-mirror.com`。)*
+*(该启动脚本已默认锁定 `hsgg-evpv` 分支；若实验室共享机存在 `labllm` 占卡，把最后一段改为 `LABLLM_AUTO_STOP=1 bash pull-and-run.sh hsgg_evpv all`；若内网访问 HuggingFace 需代理/镜像，前面加 `HTTP_PROXY`/`HTTPS_PROXY` 或 `HF_ENDPOINT=https://hf-mirror.com`；如只想跑 `Qwen3-VL-4B` 主消融不跑强基座对照，加 `SKIP_MHS_4B=1`。)*
 
-### 2. 无卡准备 / 资产下载与校验（可选，也可直接进第 3 步）
+跑完后终端最后一行会直接打印压缩包路径（例如 `$VLM_ROOT_DIR/runs/hsgg_evpv/results/all-<时间戳>.tar.gz`，不含权重与原图），直接把那**一个 `.tar.gz` 文件**发回即可。
 
-~~~bash
-# 默认下载冻结的 200 题 2-Hop/3-Hop 测试图 + Qwen3-VL-4B-Instruct + Depth-Anything-V2-Small
-bash pull-and-run.sh hsgg_evpv prepare
-~~~
-
-### 3. 挂卡后按顺序执行（建议在 `tmux` 中运行）
+### 如需分步执行或无卡提前准备
 
 ~~~bash
-# ① 5 题冒烟验收（核对显存、logits、深度估计与解析错误数为 0）
+# 仅下载校验全部模型与 200 题数据（无卡节点可用）
+bash pull-and-run.sh hsgg_evpv prepare-all
+
+# 单独跑冒烟 / 单独跑 6 组主消融 / 单独跑 3,000 题全量 2-Hop+3-Hop
 bash pull-and-run.sh hsgg_evpv smoke
-
-# ② 核心 200 题 2-Hop/3-Hop 六组消融套组（自动依次跑完并生成 suite_summary.md 对比表）
-#    包含: baseline_only -> no_crd -> no_garf -> no_reobserve -> global_evpv -> full
 bash pull-and-run.sh hsgg_evpv suite
-~~~
-
-### 4. 可选扩展实验（主套组跑完有余力再跑）
-
-~~~bash
-# 扩展 A：在已训练的 MultiHopSpatial-Qwen3-VL-4B-Instruct 强基座上验证增量纠错（自动复用 runs/multihopspatial/model-4b）
-MODEL_PRESET=mhs-4b bash pull-and-run.sh hsgg_evpv suite baseline_only,full
-
-# 扩展 B：全量 2-Hop + 3-Hop（3,000 题）完整对比
-bash pull-and-run.sh hsgg_evpv prepare-full
-bash pull-and-run.sh hsgg_evpv full_23hop baseline_only
-bash pull-and-run.sh hsgg_evpv full_23hop full
+bash pull-and-run.sh hsgg_evpv prepare-full && bash pull-and-run.sh hsgg_evpv full_23hop full
 ~~~
 
 ### 5. 内网实验室服务器（`xidian-vlm`）补充参数

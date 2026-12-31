@@ -4,10 +4,16 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  bash run.sh {prepare|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo} [ablation_or_suite_list]
+  bash run.sh {all|prepare|prepare-all|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo} [ablation_or_suite_list]
 
 Modes:
+  all           ONE-COMMAND full experiment pipeline:
+                  1) 5-Q smoke gate (qwen3-4b, fail-fast)
+                  2) 200-Q 2-Hop/3-Hop 6-ablation main suite (qwen3-4b)
+                  3) 200-Q strong-backbone suite (mhs-4b: baseline_only,full; set SKIP_MHS_4B=1 to skip)
+                  4) Combined ALL_SUMMARY.md + lightweight .tar.gz archive ready to send back
   prepare       Stage & verify VLM + Depth + MultihopSpatial frozen 200-Q dev assets (works without GPU)
+  prepare-all   Stage & verify BOTH qwen3-4b and mhs-4b + Depth + 200-Q dev assets (for offline 'all')
   prepare-full  Stage & verify VLM + Depth + all 4,500 MultihopSpatial images (works without GPU)
   smoke         Run 5 stratified 2-Hop/3-Hop questions to verify GPU/logits/depth/parsing
   dev           Run 200 stratified 2-Hop/3-Hop questions for one ablation (default: full)
@@ -21,9 +27,11 @@ Optional environment variables:
   MODEL_PATH=/abs/path/to/model             (overrides MODEL_PRESET)
   DEPTH_MODEL=depth-anything/Depth-Anything-V2-Small-hf | /abs/path
   NO_DEPTH=1                                (disable depth model)
+  SKIP_MHS_4B=1                             (in 'all' mode: skip stage 3 mhs-4b comparison)
+  MHS_ABLATIONS=baseline_only,full          (in 'all' mode: ablations for stage 3)
   VLM_ROOT_DIR=/home/ubuntu/vLM-reasoning   (workspace root for runs/)
   VLM_GPU_COUNT=4                           (max GPUs to shard across)
-  RESUME_DIR=/path/to/existing/result_dir   (resume an interrupted run/suite)
+  RESUME_DIR=/path/to/existing/result_dir   (resume an interrupted run/suite/all)
   OFFLINE_ONLY=1                            (never contact HF; require pre-staged assets)
   SKIP_PIP_INSTALL=1                        (use pre-installed PYTHON_BIN as-is)
   LABLLM_AUTO_STOP=1                        (if labllm exists: stop before run & restart on exit)
@@ -33,7 +41,7 @@ EOF
 mode="${1:-}"
 second_arg="${2:-}"
 case "$mode" in
-  prepare|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo) ;;
+  all|prepare|prepare-all|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo) ;;
   --help|-h) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -93,55 +101,165 @@ if "$python" -c "import pytest" >/dev/null 2>&1; then
 fi
 
 # 5. Check CUDA availability before downloading/running GPU workloads
-if [[ "$mode" != prepare && "$mode" != prepare-full ]]; then
+if [[ "$mode" != prepare && "$mode" != prepare-all && "$mode" != prepare-full ]]; then
   "$python" "$experiment/eval_hsgg_evpv.py" --check-devices
 fi
 
-# 6. Stage & verify pinned dataset, VLM weights, depth weights, and frozen question manifest
-model_preset="${MODEL_PRESET:-qwen3-4b}"
 resolved_json="$run_dir/resolved_assets.json"
-prep_args=(
-  --mode "$mode"
-  --run-dir "$run_dir"
-  --base-multihop-run "$base_multihop_run"
-  --model-preset "$model_preset"
-  --seed "${DEV_SEED:-20261227}"
-  --dev-limit "${DEV_LIMIT:-200}"
-  --smoke-limit "${SMOKE_LIMIT:-5}"
-  --resolved-env-out "$resolved_json"
-)
-if [[ -n "${MODEL_PATH:-}" ]]; then prep_args+=(--model-path "$MODEL_PATH"); fi
-if [[ -n "${DEPTH_MODEL:-}" ]]; then prep_args+=(--depth-model "$DEPTH_MODEL"); fi
-if [[ -n "${DATA_DIR:-}" ]]; then prep_args+=(--data-dir "$DATA_DIR"); fi
-if [[ "${NO_DEPTH:-0}" == "1" ]]; then prep_args+=(--no-depth); fi
-if [[ "${OFFLINE_ONLY:-0}" == "1" ]]; then prep_args+=(--offline-only); fi
-
-"$python" -u "$experiment/prepare_assets.py" "${prep_args[@]}"
-
-if [[ "$mode" == prepare || "$mode" == prepare-full ]]; then
-  printf 'HSGG + EVPV assets verified at %s. Attach GPU and run smoke / dev / suite.\n' "$PWD"
-  exit 0
-fi
+git_rev="$(git -C "$experiment" rev-parse HEAD 2>/dev/null || printf 'uncommitted')"
 
 read_resolved() {
   "$python" -c "import json, sys; print(json.loads(open(sys.argv[1]).read())[sys.argv[2]])" "$resolved_json" "$1"
 }
 
-resolved_data_dir="$(read_resolved RESOLVED_DATA_DIR)"
-resolved_manifest="$(read_resolved RESOLVED_MANIFEST)"
-resolved_model_path="$(read_resolved RESOLVED_MODEL_PATH)"
-resolved_depth_path="$(read_resolved RESOLVED_DEPTH_PATH)"
-expected_rows="$(read_resolved EXPECTED_ROWS)"
-data_revision="$(read_resolved DATA_REVISION)"
+stage_assets() {
+  local stage_mode="$1"
+  local stage_preset="$2"
+  local stage_model_path="$3"
+  local prep_args=(
+    --mode "$stage_mode"
+    --run-dir "$run_dir"
+    --base-multihop-run "$base_multihop_run"
+    --model-preset "$stage_preset"
+    --seed "${DEV_SEED:-20261227}"
+    --dev-limit "${DEV_LIMIT:-200}"
+    --smoke-limit "${SMOKE_LIMIT:-5}"
+    --resolved-env-out "$resolved_json"
+  )
+  if [[ -n "$stage_model_path" ]]; then prep_args+=(--model-path "$stage_model_path"); fi
+  if [[ -n "${DEPTH_MODEL:-}" ]]; then prep_args+=(--depth-model "$DEPTH_MODEL"); fi
+  if [[ -n "${DATA_DIR:-}" ]]; then prep_args+=(--data-dir "$DATA_DIR"); fi
+  if [[ "${NO_DEPTH:-0}" == "1" ]]; then prep_args+=(--no-depth); fi
+  if [[ "${OFFLINE_ONLY:-0}" == "1" ]]; then prep_args+=(--offline-only); fi
+  "$python" -u "$experiment/prepare_assets.py" "${prep_args[@]}"
+}
 
-# Optional labllm cooperation on shared laboratory GPU servers
+run_eval_stage() {
+  local stage_mode="$1"
+  local stage_preset="$2"
+  local stage_model_path="$3"
+  local stage_arg2="$4"
+  local stage_out_dir="$5"
+
+  stage_assets "$stage_mode" "$stage_preset" "$stage_model_path"
+
+  local resolved_data_dir resolved_manifest resolved_model_path resolved_depth_path expected_rows data_revision
+  resolved_data_dir="$(read_resolved RESOLVED_DATA_DIR)"
+  resolved_manifest="$(read_resolved RESOLVED_MANIFEST)"
+  resolved_model_path="$(read_resolved RESOLVED_MODEL_PATH)"
+  resolved_depth_path="$(read_resolved RESOLVED_DEPTH_PATH)"
+  expected_rows="$(read_resolved EXPECTED_ROWS)"
+  data_revision="$(read_resolved DATA_REVISION)"
+
+  mkdir -p "$stage_out_dir"
+  {
+    printf 'experiment_code\t%s\n' "$git_rev"
+    printf 'model_preset\t%s\n' "$stage_preset"
+    printf 'model_path\t%s\n' "$resolved_model_path"
+    printf 'depth_path\t%s\n' "${resolved_depth_path:-DISABLED}"
+    printf 'data_dir\t%s\n' "$resolved_data_dir"
+    printf 'data_revision\t%s\n' "$data_revision"
+    printf 'manifest\t%s\n' "$resolved_manifest"
+    printf 'mode\t%s\n' "$stage_mode"
+    printf 'arg2\t%s\n' "${stage_arg2:-default}"
+    printf 'expected_rows\t%s\n' "$expected_rows"
+  } > "$stage_out_dir/versions.tsv"
+
+  local eval_args=(
+    --mode "$stage_mode"
+    --data-dir "$resolved_data_dir"
+    --manifest "$resolved_manifest"
+    --model-path "$resolved_model_path"
+    --output-dir "$stage_out_dir"
+    --resume
+  )
+  if [[ -n "$resolved_depth_path" ]]; then
+    eval_args+=(--depth-model "$resolved_depth_path")
+  else
+    eval_args+=(--no-depth)
+  fi
+  if [[ "${USE_FLASH_ATTENTION:-0}" == "1" ]]; then
+    eval_args+=(--flash-attention)
+  fi
+  if [[ "$stage_mode" == suite ]]; then
+    if [[ -n "$stage_arg2" ]]; then
+      eval_args+=(--suite-ablations "$stage_arg2")
+    elif [[ -n "${ABLATIONS:-}" ]]; then
+      eval_args+=(--suite-ablations "$ABLATIONS")
+    fi
+  else
+    eval_args+=(--ablation "${stage_arg2:-full}")
+  fi
+
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$python" -u "$experiment/eval_hsgg_evpv.py" \
+    "${eval_args[@]}" 2>&1 | tee -a "$stage_out_dir/console.log"
+}
+
+model_preset="${MODEL_PRESET:-qwen3-4b}"
+model_path_override="${MODEL_PATH:-}"
+
+# 6. Prepare-only modes (GPU-less asset staging & verification)
+if [[ "$mode" == prepare || "$mode" == prepare-full ]]; then
+  stage_assets "$mode" "$model_preset" "$model_path_override"
+  printf 'HSGG + EVPV assets verified at %s. Attach GPU and run smoke / suite / all.\n' "$PWD"
+  exit 0
+fi
+if [[ "$mode" == prepare-all ]]; then
+  stage_assets prepare "$model_preset" "$model_path_override"
+  if [[ "${SKIP_MHS_4B:-0}" != "1" ]]; then
+    stage_assets prepare mhs-4b ""
+  fi
+  printf 'All HSGG + EVPV assets (qwen3-4b + mhs-4b + depth + 200-Q dev) verified at %s.\n' "$PWD"
+  exit 0
+fi
+
+# Optional labllm cooperation on shared laboratory GPU servers (held across all stages)
 if [[ "${LABLLM_AUTO_STOP:-0}" == "1" ]] && command -v labllm >/dev/null 2>&1; then
-  labllm stop "${LABLLM_STOP_HOURS:-12}" || true
+  labllm stop "${LABLLM_STOP_HOURS:-18}" || true
   trap 'labllm start || true' EXIT
 fi
 
-# 7. Create or reuse output directory + write versions.tsv provenance
 stamp="$(TZ=Asia/Hong_Kong date +%Y%m%d-%H%M%S)"
+
+# 7. One-command full experiment mode: smoke -> main 6-ablation suite -> strong-backbone suite -> pack archive
+if [[ "$mode" == all ]]; then
+  if [[ -n "${RESUME_DIR:-}" ]]; then
+    all_dir="$RESUME_DIR"
+    mkdir -p "$all_dir"
+  else
+    all_dir="$(mktemp -d "$PWD/results/all-${stamp}-XXXXXX")"
+  fi
+  printf '=== HSGG + EVPV FULL PIPELINE ===\nMaster directory: %s\n' "$all_dir" | tee -a "$all_dir/master_console.log"
+  {
+    printf 'experiment_code\t%s\n' "$git_rev"
+    printf 'primary_model_preset\t%s\n' "$model_preset"
+    printf 'skip_mhs_4b\t%s\n' "${SKIP_MHS_4B:-0}"
+    printf 'mhs_ablations\t%s\n' "${MHS_ABLATIONS:-baseline_only,full}"
+    printf 'started_at\t%s\n' "$stamp"
+  } > "$all_dir/versions.tsv"
+
+  printf '\n[Stage 1/3] Running 5-question smoke gate (%s)...\n' "$model_preset" | tee -a "$all_dir/master_console.log"
+  run_eval_stage smoke "$model_preset" "$model_path_override" full "$all_dir/01_smoke_qwen3_4b" \
+    2>&1 | tee -a "$all_dir/master_console.log"
+
+  printf '\n[Stage 2/3] Running 200-question 6-ablation main suite (%s)...\n' "$model_preset" | tee -a "$all_dir/master_console.log"
+  run_eval_stage suite "$model_preset" "$model_path_override" "$second_arg" "$all_dir/02_suite_qwen3_4b" \
+    2>&1 | tee -a "$all_dir/master_console.log"
+
+  if [[ "${SKIP_MHS_4B:-0}" != "1" ]]; then
+    printf '\n[Stage 3/3] Running 200-question strong-backbone comparison (mhs-4b)...\n' | tee -a "$all_dir/master_console.log"
+    run_eval_stage suite mhs-4b "" "${MHS_ABLATIONS:-baseline_only,full}" "$all_dir/03_suite_mhs_4b" \
+      2>&1 | tee -a "$all_dir/master_console.log"
+  else
+    printf '\n[Stage 3/3] Skipped mhs-4b comparison (SKIP_MHS_4B=1).\n' | tee -a "$all_dir/master_console.log"
+  fi
+
+  printf '\n[Final] Aggregating ALL_SUMMARY.md and packing handback archive...\n' | tee -a "$all_dir/master_console.log"
+  "$python" -u "$experiment/eval_hsgg_evpv.py" --pack-all-dir "$all_dir" 2>&1 | tee -a "$all_dir/master_console.log"
+  exit 0
+fi
+
+# 8. Single-mode execution (smoke / dev / suite / full_23hop / full)
 if [[ -n "${RESUME_DIR:-}" ]]; then
   output_dir="$RESUME_DIR"
   mkdir -p "$output_dir"
@@ -151,47 +269,4 @@ else
   output_dir="$(mktemp -d "$PWD/results/${tag}-${model_preset}-${stamp}-XXXXXX")"
 fi
 printf 'Result directory: %s\n' "$output_dir"
-
-git_rev="$(git -C "$experiment" rev-parse HEAD 2>/dev/null || printf 'uncommitted')"
-{
-  printf 'experiment_code\t%s\n' "$git_rev"
-  printf 'model_preset\t%s\n' "$model_preset"
-  printf 'model_path\t%s\n' "$resolved_model_path"
-  printf 'depth_path\t%s\n' "${resolved_depth_path:-DISABLED}"
-  printf 'data_dir\t%s\n' "$resolved_data_dir"
-  printf 'data_revision\t%s\n' "$data_revision"
-  printf 'manifest\t%s\n' "$resolved_manifest"
-  printf 'mode\t%s\n' "$mode"
-  printf 'arg2\t%s\n' "${second_arg:-default}"
-  printf 'expected_rows\t%s\n' "$expected_rows"
-} > "$output_dir/versions.tsv"
-
-# 8. Strictly offline GPU inference with crash-safe resume
-eval_args=(
-  --mode "$mode"
-  --data-dir "$resolved_data_dir"
-  --manifest "$resolved_manifest"
-  --model-path "$resolved_model_path"
-  --output-dir "$output_dir"
-  --resume
-)
-if [[ -n "$resolved_depth_path" ]]; then
-  eval_args+=(--depth-model "$resolved_depth_path")
-else
-  eval_args+=(--no-depth)
-fi
-if [[ "${USE_FLASH_ATTENTION:-0}" == "1" ]]; then
-  eval_args+=(--flash-attention)
-fi
-if [[ "$mode" == suite ]]; then
-  if [[ -n "$second_arg" ]]; then
-    eval_args+=(--suite-ablations "$second_arg")
-  elif [[ -n "${ABLATIONS:-}" ]]; then
-    eval_args+=(--suite-ablations "$ABLATIONS")
-  fi
-else
-  eval_args+=(--ablation "${second_arg:-full}")
-fi
-
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$python" -u "$experiment/eval_hsgg_evpv.py" \
-  "${eval_args[@]}" 2>&1 | tee -a "$output_dir/console.log"
+run_eval_stage "$mode" "$model_preset" "$model_path_override" "$second_arg" "$output_dir"

@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import tarfile
 import time
 from typing import Any, Sequence
 
@@ -312,6 +313,77 @@ def summarize_suite_results(
     write_json(suite_dir / "suite_summary.json", payload)
     (suite_dir / "suite_summary.md").write_text(md, encoding="utf-8")
     return payload, md
+
+
+def pack_all_results(all_dir: Path) -> tuple[Path, Path]:
+    """Generate combined ALL_SUMMARY.md and a clean lightweight .tar.gz handback archive."""
+    all_dir = all_dir.resolve()
+    sections: list[str] = [
+        f"# HSGG + EVPV Full Run Summary (`{all_dir.name}`)",
+        "",
+    ]
+
+    smoke_metrics = all_dir / "01_smoke_qwen3_4b" / "metrics.json"
+    if smoke_metrics.is_file():
+        sm = json.loads(smoke_metrics.read_bytes())
+        fin = sm["overall"]["final"]
+        diag = sm["correction_diagnostics"]
+        sections.extend(
+            [
+                "## 1. Smoke Gate (`01_smoke_qwen3_4b`)",
+                "",
+                f"- Evaluated: {fin['mcq_evaluated']} | MCQ Acc: {fin['mcq_accuracy']:.2f}% | "
+                f"Acc@50IoU: {fin['acc_at_iou50']:.2f}% | Avg IoU: {fin['avg_iou']:.4f} | "
+                f"Unparsed answers/boxes: {diag['unparsed_answers']}/{diag['unparsed_boxes']}",
+                "",
+            ]
+        )
+
+    for title, subdir in (
+        ("## 2. Main 6-Ablation Suite (`02_suite_qwen3_4b`)", "02_suite_qwen3_4b"),
+        ("## 3. Strong-Backbone Comparison (`03_suite_mhs_4b`)", "03_suite_mhs_4b"),
+    ):
+        md_file = all_dir / subdir / "suite_summary.md"
+        if md_file.is_file():
+            body = md_file.read_text(encoding="utf-8").strip()
+            # Drop leading H1 line from child suite_summary.md to keep clean heading hierarchy.
+            lines = body.splitlines()
+            if lines and lines[0].startswith("# "):
+                body = "\n".join(lines[1:]).strip()
+            sections.extend([title, "", body, ""])
+
+    summary_path = all_dir / "ALL_SUMMARY.md"
+    summary_path.write_text("\n".join(sections).strip() + "\n", encoding="utf-8")
+
+    archive_path = all_dir.parent / f"{all_dir.name}.tar.gz"
+    keep_names = {
+        "ALL_SUMMARY.md",
+        "master_console.log",
+        "versions.tsv",
+        "console.log",
+        "config.json",
+        "suite_summary.md",
+        "suite_summary.json",
+        "metrics.json",
+        "predictions.json",
+        "traces.jsonl",
+        "scenealign_subgraphs.json",
+    }
+    with tarfile.open(archive_path, "w:gz") as tar:
+        for path in sorted(all_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(all_dir)
+            if any(part.startswith("shard-") for part in rel.parts):
+                continue
+            if path.name not in keep_names:
+                continue
+            tar.add(path, arcname=str(Path(all_dir.name) / rel))
+
+    size_mb = archive_path.stat().st_size / (1024 * 1024)
+    print(f"Combined summary written to: {summary_path}", flush=True)
+    print(f"Handback archive ready: {archive_path} ({size_mb:.2f} MB)", flush=True)
+    return summary_path, archive_path
 
 
 def run_mock_demo(output_dir: Path, ablation: str) -> None:
@@ -625,6 +697,7 @@ def run_single_ablation_sharded(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Training-free HSGG + EVPV evaluation on MultihopSpatial.")
     p.add_argument("--check-devices", action="store_true", help="Verify CUDA device availability and exit.")
+    p.add_argument("--pack-all-dir", default="", help="Aggregate ALL_SUMMARY.md and .tar.gz for a completed 'all' run directory.")
     p.add_argument(
         "--mode",
         choices=("mock_demo", "smoke", "dev", "suite", "full_23hop", "full"),
@@ -669,6 +742,10 @@ def main() -> None:
 
     if args.check_devices:
         print("Selected CUDA devices:", ", ".join(available_cuda_devices(args.gpus)), flush=True)
+        return
+
+    if args.pack_all_dir:
+        pack_all_results(Path(args.pack_all_dir))
         return
 
     if args.worker_dir:

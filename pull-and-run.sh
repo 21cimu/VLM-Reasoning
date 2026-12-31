@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 Usage:
   bash pull-and-run.sh multihopspatial {prepare|smoke|full}
-  bash pull-and-run.sh hsgg_evpv {prepare|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo} [ablation]
+  bash pull-and-run.sh hsgg_evpv {all|prepare|prepare-all|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo} [ablation]
 EOF
 }
 
@@ -31,7 +31,7 @@ case "$exp" in
     ;;
   hsgg_evpv)
     case "$mode" in
-      prepare|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo) ;;
+      all|prepare|prepare-all|prepare-full|smoke|dev|suite|full_23hop|full|mock_demo) ;;
       *) usage >&2; exit 2 ;;
     esac
     ;;

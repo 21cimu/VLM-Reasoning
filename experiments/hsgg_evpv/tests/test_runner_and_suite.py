@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import tarfile
 
 from eval_hsgg_evpv import (
     load_completed_shard_records,
+    pack_all_results,
     summarize_merged_predictions,
     summarize_suite_results,
 )
@@ -120,3 +122,42 @@ def test_summarize_suite_results_generates_json_and_markdown_table(tmp_path: Pat
     assert (tmp_path / "suite_summary.md").is_file()
     assert (tmp_path / "suite_summary.json").is_file()
     assert "| `full` | 2 | 100.00 | 100.00 |" in md
+
+
+def test_pack_all_results_creates_combined_summary_and_clean_tarball(tmp_path: Path) -> None:
+    all_dir = tmp_path / "all-20261231-090000"
+    smoke_dir = all_dir / "01_smoke_qwen3_4b"
+    suite_dir = all_dir / "02_suite_qwen3_4b"
+    mhs_dir = all_dir / "03_suite_mhs_4b"
+    for d in (smoke_dir, suite_dir / "full" / "shard-00", mhs_dir / "full"):
+        d.mkdir(parents=True)
+
+    sample_row = [
+        {
+            "id": 1, "hop": "2hop", "view": "exo",
+            "initial_prediction": "(b) wrong", "initial_score": False, "initial_iou": 0.0,
+            "prediction": "(a) right", "score": True, "iou": 0.85,
+            "pred_bbox": [0.1, 0.1, 0.2, 0.2], "intervened": True, "vlm_calls": 6,
+        }
+    ]
+    metrics = summarize_merged_predictions(sample_row)
+    (smoke_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    (suite_dir / "full" / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    (suite_dir / "full" / "shard-00" / "traces.jsonl").write_text("temp shard\n", encoding="utf-8")
+    summarize_suite_results(suite_dir, ["full"])
+    (mhs_dir / "full" / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    summarize_suite_results(mhs_dir, ["full"])
+
+    summary_path, archive_path = pack_all_results(all_dir)
+    assert summary_path.is_file()
+    text = summary_path.read_text(encoding="utf-8")
+    assert "Smoke Gate" in text
+    assert "Main 6-Ablation Suite" in text
+    assert "Strong-Backbone Comparison" in text
+
+    assert archive_path.is_file()
+    with tarfile.open(archive_path, "r:gz") as tar:
+        names = tar.getnames()
+    assert any(n.endswith("ALL_SUMMARY.md") for n in names)
+    assert any(n.endswith("02_suite_qwen3_4b/suite_summary.md") for n in names)
+    assert not any("shard-00" in n for n in names)

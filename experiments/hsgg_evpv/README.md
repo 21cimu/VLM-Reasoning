@@ -2,30 +2,18 @@
 
 面向 `MultihopSpatial`（聚焦 2-Hop、3-Hop × Ego/Exo）的免训练推理期验证与局部纠错实验包，结合按需 **HSGG**（分层实体定位 + 几何约束 `GA-RF` + 对比关系解码 `GG-CRD`）与局部 **EVPV**（显式视觉依赖清单 + 逐条关系可靠性 $p_j$ + 冲突门控局部重观察修正）。
 
-## 一、给服务器操作人的最简运行流程（拉取即可跑）
+## 一、给服务器操作人的最简运行流程（一条命令全跑完）
 
-本脚本会自动完成：独立 `.venv` 依赖安装（或自动复用已有 `runs/multihopspatial/.venv`）、内置单测自检、冻结权重与数据集下载校验（含 SHA-256 核对）、多卡分片、严格离线推理（`HF_HUB_OFFLINE=1`）、逐题落盘断点续跑与自动生成汇总表。
+本脚本会自动完成：独立 `.venv` 依赖安装（或自动复用已有 `runs/multihopspatial/.venv`）、内置单测自检、冻结权重与数据集下载校验（含 SHA-256 核对）、5 题冒烟门禁、200 题 6 组主消融、强基座对照、严格离线多卡推理（`HF_HUB_OFFLINE=1`）、逐题落盘断点续跑，以及生成 `ALL_SUMMARY.md` 并打包 `.tar.gz` 压缩包。
 
 ```bash
-# 0. 进入服务器数据盘/工作目录（推荐在 tmux 中运行）
-mkdir -p /home/ubuntu/vLM-reasoning && cd /home/ubuntu/vLM-reasoning
-export VLM_ROOT_DIR="$PWD"
-curl -fsSLo pull-and-run.sh https://raw.githubusercontent.com/21cimu/VLM-Reasoning/hsgg-evpv/pull-and-run.sh
-
-# 1. （可选，无卡机器也可先跑）准备并校验全部资产：
-#    - MultihopSpatial 200 题 2-Hop/3-Hop 冻结分层清单及图片
-#    - Qwen/Qwen3-VL-4B-Instruct 冻结权重
-#    - depth-anything/Depth-Anything-V2-Small-hf 深度权重（约 100 MB）
-bash pull-and-run.sh hsgg_evpv prepare
-
-# 2. 冒烟验证（5 题，几分钟内完成；验收指标：零报错、成功输出选项与框）
-bash pull-and-run.sh hsgg_evpv smoke
-
-# 3. 正式 200 题 6 组消融实验套组（固定同批 200 题：2hop/3hop × ego/exo 各 50 题）
-#    自动依次运行：baseline_only -> no_crd -> no_garf -> no_reobserve -> global_evpv -> full
-#    结束后自动生成 suite_summary.md 与 suite_summary.json
-bash pull-and-run.sh hsgg_evpv suite
+# 一条命令全自动跑完（建议放在 tmux 中执行）
+mkdir -p /home/ubuntu/vLM-reasoning && cd /home/ubuntu/vLM-reasoning && export VLM_ROOT_DIR="$PWD" && curl -fsSLo pull-and-run.sh https://raw.githubusercontent.com/21cimu/VLM-Reasoning/hsgg-evpv/pull-and-run.sh && bash pull-and-run.sh hsgg_evpv all
 ```
+
+- 跑完后直接把终端最后一行提示的 `$VLM_ROOT_DIR/runs/hsgg_evpv/results/all-<时间戳>.tar.gz` 发回即可（不含权重和原图）。
+- 中途断线续跑：`RESUME_DIR=$PWD/runs/hsgg_evpv/results/all-<时间戳> bash pull-and-run.sh hsgg_evpv all`。
+- 如需无卡提前准备全部权重与数据：`bash pull-and-run.sh hsgg_evpv prepare-all`。
 
 ### 计划内实验矩阵
 
