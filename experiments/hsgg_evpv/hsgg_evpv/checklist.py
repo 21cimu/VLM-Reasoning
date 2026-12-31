@@ -93,7 +93,67 @@ PREDICATE_SYNONYMS: dict[str, str] = {
     "has_attribute": "has_attribute",
     "facing": "facing",
     "orientation": "facing",
+    "toward_camera": "toward_camera",
+    "toward camera": "toward_camera",
+    "toward the camera": "toward_camera",
+    "towards camera": "toward_camera",
+    "towards the camera": "toward_camera",
+    "facing camera": "toward_camera",
+    "facing the camera": "toward_camera",
+    "facing toward the camera": "toward_camera",
+    "facing towards the camera": "toward_camera",
+    "facing forward": "toward_camera",
+    "away_from_camera": "away_from_camera",
+    "away from camera": "away_from_camera",
+    "away from the camera": "away_from_camera",
+    "facing away": "away_from_camera",
+    "facing away from camera": "away_from_camera",
+    "facing away from the camera": "away_from_camera",
+    "back to camera": "away_from_camera",
+    "facing_left": "facing_left",
+    "facing left": "facing_left",
+    "facing toward the left": "facing_left",
+    "facing toward the left side of the image": "facing_left",
+    "facing_right": "facing_right",
+    "facing right": "facing_right",
+    "facing toward the right": "facing_right",
+    "facing toward the right side of the image": "facing_right",
 }
+
+GEOMETRIC_PREDICATES: frozenset[str] = frozenset(
+    {
+        "left_of",
+        "right_of",
+        "on_left_side",
+        "on_right_side",
+        "on_top_side",
+        "on_bottom_side",
+        "above",
+        "below",
+        "higher_than",
+        "lower_than",
+        "highest",
+        "lowest",
+        "closest_to",
+        "farthest_from",
+        "closer_to",
+        "farther_from",
+    }
+)
+
+INTERACTION_PREDICATES: frozenset[str] = frozenset(
+    {
+        "on",
+        "holding",
+        "wearing",
+        "touching",
+        "inside",
+        "next_to",
+        "near",
+        "in_front_of",
+        "behind",
+    }
+)
 
 PREDICATE_ANTONYMS: dict[str, str] = {
     "left_of": "right_of",
@@ -216,6 +276,64 @@ def get_contrast_predicates(predicate: str) -> list[str]:
     return [canon, "not_related"]
 
 
+def is_geometric_predicate(predicate: str) -> bool:
+    return canonicalize_predicate(predicate) in GEOMETRIC_PREDICATES
+
+
+def build_natural_initial_prompt(question: SpatialQuestion) -> str:
+    """Step 1a (decoupled): natural unconstrained spatial reasoning + official Answer/BBox format."""
+    options_str = ", ".join(f"({k}) {v}" for k, v in sorted(question.options.items()))
+    return (
+        f"{question.stem}\n"
+        f"Choices: {options_str}\n\n"
+        "Think step by step about the relevant objects, perspective (if from a person's viewpoint), "
+        "and spatial relations in the image. Then provide your final answer and the bounding box "
+        "of the exact object corresponding to your answer in [0, 1000] integer coordinates.\n\n"
+        "Please end your response with these exact two lines:\n"
+        "Answer: (x) option text\n"
+        "Bounding Box: [x1, y1, x2, y2]\n"
+    )
+
+
+def build_checklist_extraction_prompt(
+    question: SpatialQuestion,
+    initial_cot_text: str,
+    answer_text: str | None,
+) -> str:
+    """Step 1b (decoupled, text-only): extract explicit EVPV dependencies & ego anchor cleanly."""
+    return (
+        "You are extracting an explicit visual premise checklist from a spatial reasoning question and draft answer.\n"
+        "Do NOT solve the question yourself; faithfully decompose the required spatial constraints "
+        "and the draft reasoning's visual claims into verifiable atomic premises.\n\n"
+        f"Question (choices omitted): {question.stem}\n"
+        f"Expected viewpoint: {question.view}\n"
+        f"Draft reasoning:\n{initial_cot_text.strip()}\n"
+        f"Draft chosen object: {answer_text or 'unknown'}\n\n"
+        "Return ONLY a single valid JSON object matching this schema:\n"
+        "{\n"
+        '  "view": "exo | ego",\n'
+        '  "ego_anchor": "exact phrase of the reference person/object whose perspective is used, or null",\n'
+        '  "reasoning_steps": [\n'
+        "    {\n"
+        '      "step_text": "One atomic claim from the draft reasoning",\n'
+        '      "visual_dependency": {\n'
+        '        "type": "attribute | position | relation | perspective",\n'
+        '        "subject": "object phrase",\n'
+        '        "predicate": "left_of | right_of | in_front_of | behind | closest_to | farthest_from | closer_to | farther_from | on_left_side | on_right_side | highest | lowest | above | below | on | holding | wearing | facing | has_attribute",\n'
+        '        "object": "reference object phrase or facing direction (toward_camera/away_from_camera/facing_left/facing_right) or attribute value or null",\n'
+        '        "view": "exo | ego",\n'
+        '        "ref_anchor": "ego_anchor phrase or null"\n'
+        "      }\n"
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Rules:\n"
+        "- If the question is from a person/object's perspective, ALWAYS fill ego_anchor and include a 'facing' claim for ego_anchor.\n"
+        "- Always resolve pronouns ('him', 'her', 'his', 'their') to the concrete ego_anchor phrase.\n"
+        "- Keep 1 to 4 concise verifiable claims; set visual_dependency to null for pure logic steps.\n"
+    )
+
+
 def build_initial_checklist_prompt(question: SpatialQuestion) -> str:
     """Build the Stage-1 EVPV prompt eliciting steps + visual_dependency checklist + answer/bbox."""
     options_str = ", ".join(f"({k}) {v}" for k, v in sorted(question.options.items()))
@@ -292,29 +410,30 @@ def extract_json_object(raw_text: str) -> dict[str, Any] | None:
 def parse_answer_from_text(
     raw_text: str, options: dict[str, str]
 ) -> tuple[str | None, str | None]:
-    """Extract (letter, '(x) option text') from answer field or free-form response."""
+    """Extract (letter, '(x) option text') preferring the LAST explicit Answer/option mention."""
     if not raw_text:
         return None, None
-    # Prefer explicit "Answer: (x)" marker first.
-    m = re.search(r"Answer\s*:\s*\(?([a-dA-D])\)?", raw_text, flags=re.IGNORECASE)
-    if not m:
-        m = re.search(r"\(([a-dA-D])\)", raw_text)
-    if not m:
-        stripped = raw_text.strip().lower()
-        if stripped in {"a", "b", "c", "d"}:
-            letter = stripped
-        else:
-            # Try matching option text directly.
-            lowered = raw_text.lower()
-            letter = None
-            for k, v in options.items():
-                if v and v.lower() in lowered:
-                    letter = k
-                    break
-            if letter is None:
-                return None, None
+    # Prefer the LAST explicit "Answer: (x)" marker (safe for multi-paragraph CoT).
+    explicit = re.findall(r"Answer\s*:\s*\(?([a-dA-D])\)?", raw_text, flags=re.IGNORECASE)
+    if explicit:
+        letter: str | None = explicit[-1].lower()
     else:
-        letter = m.group(1).lower()
+        parens = re.findall(r"\(([a-dA-D])\)", raw_text)
+        if parens:
+            letter = parens[-1].lower()
+        else:
+            stripped = raw_text.strip().lower()
+            if stripped in {"a", "b", "c", "d"}:
+                letter = stripped
+            else:
+                lowered = raw_text.lower()
+                letter = None
+                for k, v in options.items():
+                    if v and v.lower() in lowered:
+                        letter = k
+                        break
+                if letter is None:
+                    return None, None
 
     opt_text = options.get(letter, "")
     formatted = f"({letter}) {opt_text}".strip() if opt_text else f"({letter})"
@@ -322,32 +441,43 @@ def parse_answer_from_text(
 
 
 def parse_bbox_from_text(raw_text: str) -> list[float] | None:
-    """Extract [x1, y1, x2, y2] from 'Bounding Box: [...]' or first 4-number bracket."""
+    """Extract [x1, y1, x2, y2] preferring the LAST 'Bounding Box: [...]' or bracketed 4-tuple."""
     if not raw_text:
         return None
-    m = re.search(
-        r"Bounding\s*Box\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
-        raw_text,
-        flags=re.IGNORECASE,
+    explicit = list(
+        re.finditer(
+            r"Bounding\s*Box\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
+            raw_text,
+            flags=re.IGNORECASE,
+        )
     )
-    if not m:
-        m = re.search(
+    matches = explicit or list(
+        re.finditer(
             r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
             raw_text,
         )
-    if not m:
+    )
+    if not matches:
         return None
+    m = matches[-1]
     return qwen1000_to_norm_xyxy([float(m.group(i)) for i in range(1, 5)])
 
 
 def _infer_ref_anchor_from_question(question: SpatialQuestion) -> str | None:
-    m = re.search(
-        r"from the perspective of (?:the )?([^,?]+)",
-        question.stem,
-        flags=re.IGNORECASE,
+    ego_patterns = (
+        r"from the perspective of (?:the )?([^,?\.]+)",
+        r"from (?:the )?([^,?\.]+?)'s (?:perspective|point of view|viewpoint|position)",
+        r"according to (?:the )?([^,?\.]+?)(?:,|\?|$|\s+which\b|\s+what\b|\s+who\b)",
+        r"standing in (?:the )?([^,?\.]+?)'s (?:shoes|position|place)",
+        r"if you were (?:the )?([^,?\.]+?)(?:,|\?|$)",
+        r"to (?:the )?([a-z0-9\s\-]+?)'s (?:left|right|front|back)",
     )
-    if m:
-        return m.group(1).strip()
+    for pat in ego_patterns:
+        m = re.search(pat, question.stem, flags=re.IGNORECASE)
+        if m:
+            cand = m.group(1).strip().rstrip(".,;")
+            if cand and cand.lower() not in {"image", "camera", "viewer", "the image", "the camera"}:
+                return cand
     m_ref = re.search(
         r"(?:closest to|farthest from|furthest from|left of|right of|in front of|behind|near|next to|on)\s+(?:the )?([a-z0-9\s\-]+?)(?:\?|$|,|\s+is\b)",
         question.stem,
@@ -450,6 +580,83 @@ def extract_fallback_claims(
     return claims
 
 
+def parse_decoupled_stage1(
+    natural_raw: str,
+    checklist_raw: str,
+    question: SpatialQuestion,
+) -> InitialReasoningOutput:
+    """Parse Step 1a (natural CoT + Answer/BBox) + Step 1b (pure-text EVPV checklist JSON)."""
+    answer_letter, answer_text = parse_answer_from_text(natural_raw, question.options)
+    pred_bbox_norm = parse_bbox_from_text(natural_raw)
+    # Also tolerate JSON output if a mock or model replied in JSON during Step 1a.
+    if answer_letter is None or pred_bbox_norm is None:
+        nat_json = extract_json_object(natural_raw)
+        if nat_json is not None:
+            if answer_letter is None and isinstance(nat_json.get("answer"), str):
+                answer_letter, answer_text = parse_answer_from_text(nat_json["answer"], question.options)
+            raw_box = nat_json.get("bounding_box") or nat_json.get("bbox")
+            if pred_bbox_norm is None and isinstance(raw_box, list) and len(raw_box) == 4:
+                try:
+                    pred_bbox_norm = qwen1000_to_norm_xyxy([float(v) for v in raw_box])
+                except (TypeError, ValueError):
+                    pass
+
+    payload = extract_json_object(checklist_raw)
+    steps: list[ReasoningStep] = []
+    claims: list[VisualDependencyClaim] = []
+    default_anchor = _infer_ref_anchor_from_question(question)
+    ego_anchor = default_anchor
+
+    if payload is not None:
+        raw_ego = payload.get("ego_anchor") or payload.get("ref_anchor")
+        if isinstance(raw_ego, str) and raw_ego.strip() and raw_ego.strip().lower() != "null":
+            ego_anchor = raw_ego.strip()
+        raw_steps = (
+            payload.get("reasoning_steps")
+            or payload.get("steps")
+            or payload.get("claims")
+            or []
+        )
+        if isinstance(raw_steps, list):
+            for idx, item in enumerate(raw_steps, start=1):
+                if not isinstance(item, dict):
+                    continue
+                step_text = str(item.get("step_text") or item.get("text") or "").strip()
+                raw_dep = item.get("visual_dependency")
+                if raw_dep is None and "predicate" in item:
+                    raw_dep = item
+                claim = _parse_dependency_item(
+                    raw_dep=raw_dep,
+                    step_index=idx,
+                    claim_idx=len(claims) + 1,
+                    question=question,
+                    default_anchor=ego_anchor,
+                )
+                if claim is not None:
+                    claims.append(claim)
+                steps.append(ReasoningStep(step_index=idx, step_text=step_text, visual_dependency=claim))
+
+    # Ensure Ego questions always carry the resolved ego_anchor and at least a fallback checklist if empty.
+    if not claims:
+        claims = extract_fallback_claims(question, answer_letter)
+    if question.view == "ego" and ego_anchor:
+        for c in claims:
+            if c.view == "ego" and not c.ref_anchor:
+                c.ref_anchor = ego_anchor
+
+    return InitialReasoningOutput(
+        steps=steps,
+        claims=claims,
+        answer_letter=answer_letter,
+        answer_text=answer_text,
+        pred_bbox_norm=pred_bbox_norm,
+        ego_anchor=ego_anchor if question.view == "ego" else None,
+        raw_response=natural_raw,
+        checklist_raw_response=checklist_raw,
+        parse_ok=(answer_letter is not None),
+    )
+
+
 def parse_initial_reasoning(
     raw_text: str, question: SpatialQuestion
 ) -> InitialReasoningOutput:
@@ -518,6 +725,7 @@ def parse_initial_reasoning(
         answer_letter=answer_letter,
         answer_text=answer_text,
         pred_bbox_norm=pred_bbox_norm,
+        ego_anchor=default_anchor if question.view == "ego" else None,
         raw_response=raw_text,
         parse_ok=parse_ok and (answer_letter is not None),
     )

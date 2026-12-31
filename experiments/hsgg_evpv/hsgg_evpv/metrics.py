@@ -134,6 +134,7 @@ def trace_to_official_prediction_row(trace: PipelineTrace) -> dict[str, Any]:
         "initial_iou": trace.initial_iou,
         "initial_score": trace.initial_mcq_correct,
         "intervened": trace.intervened,
+        "revision_aborted_by_reobs": trace.revision_aborted_by_reobs,
         "conflict_claim_ids": trace.conflict_claim_ids,
         "global_evpv_reliability": trace.global_evpv_reliability,
         "vlm_calls": trace.vlm_calls,

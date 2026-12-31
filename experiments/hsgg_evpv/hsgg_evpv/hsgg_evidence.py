@@ -13,6 +13,7 @@ from .checklist import (
     extract_json_object,
     get_antonym,
     get_contrast_predicates,
+    is_geometric_predicate,
 )
 from .geometry import (
     box_center,
@@ -302,6 +303,9 @@ class OnDemandHSGGBuilder:
         for opt_text in question.options.values():
             if opt_text.strip():
                 labels.append(opt_text.strip())
+        # Include resolved ego anchor explicitly so perspective heading is always grounded.
+        if initial.ego_anchor and initial.ego_anchor.strip():
+            labels.append(initial.ego_anchor.strip())
         # Include all entities named in EVPV visual dependency claims.
         for claim in initial.claims:
             if claim.subject.strip():
@@ -626,6 +630,9 @@ class OnDemandHSGGBuilder:
         )
         extra_geom_block = ("\n" + "\n".join(extra_geom_lines) + "\n") if extra_geom_lines else ""
 
+        is_geom_pred = is_geometric_predicate(claimed)
+        effective_alpha = self.config.geometric_crd_alpha if is_geom_pred else self.config.crd_alpha
+
         if obj_node is not None:
             all_roi_boxes = [subj_node.bbox_norm, obj_node.bbox_norm] + [b for _, b, _ in extra_boxes]
             roi = union_box(all_roi_boxes, pad=self.config.roi_padding)
@@ -640,19 +647,29 @@ class OnDemandHSGGBuilder:
                 f"{options_block}\n"
                 f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
-            amateur_geom = (
-                f"Subject [S] '{subj_node.label}': bbox={norm_xyxy_to_qwen1000(subj_node.bbox_norm)}, "
-                f"relative_depth={subj_node.depth_median}.\n"
-                f"Object [O] '{obj_node.label}': bbox={norm_xyxy_to_qwen1000(obj_node.bbox_norm)}, "
-                f"relative_depth={obj_node.depth_median}.\n"
-                f"{extra_geom_block}"
-            )
-            amateur_prompt = (
-                "Without seeing the image pixels, predict the spatial relation of [S] relative to [O] "
-                f"{view_desc} based ONLY on coarse bounding-box geometry and linguistic priors:\n"
-                f"{amateur_geom}{options_block}\n"
-                f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
-            )
+            if is_geom_pred:
+                # For pure geometric/metric predicates, exact boxes+depth encode the true answer;
+                # Amateur must ONLY use object-name linguistic priors so CRD never cancels true geometry.
+                amateur_prompt = (
+                    f"Without seeing the image or any coordinates, guess purely from typical object names "
+                    f"what spatial relation '{subj_node.label}' has relative to '{obj_node.label}':\n"
+                    f"{options_block}\n"
+                    f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
+                )
+            else:
+                amateur_geom = (
+                    f"Subject [S] '{subj_node.label}': bbox={norm_xyxy_to_qwen1000(subj_node.bbox_norm)}, "
+                    f"relative_depth={subj_node.depth_median}.\n"
+                    f"Object [O] '{obj_node.label}': bbox={norm_xyxy_to_qwen1000(obj_node.bbox_norm)}, "
+                    f"relative_depth={obj_node.depth_median}.\n"
+                    f"{extra_geom_block}"
+                )
+                amateur_prompt = (
+                    "Without seeing the image pixels, predict the spatial relation of [S] relative to [O] "
+                    f"{view_desc} based ONLY on coarse bounding-box geometry and linguistic priors:\n"
+                    f"{amateur_geom}{options_block}\n"
+                    f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
+                )
         else:
             labeled = [(f"S: {subj_node.label[:18]}", subj_node.bbox_norm, (220, 38, 38))] + extra_boxes
             expert_img = draw_labeled_boxes_on_crop(image, [0.0, 0.0, 1.0, 1.0], labeled)
@@ -662,16 +679,25 @@ class OnDemandHSGGBuilder:
                 f"{options_block}\n"
                 f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
             )
-            amateur_prompt = (
-                "Without seeing the image pixels, predict the position of [S] based ONLY on "
-                f"label '{subj_node.label}' and coarse box {norm_xyxy_to_qwen1000(subj_node.bbox_norm)}:\n"
-                f"{extra_geom_block}{options_block}\n"
-                f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
-            )
+            if is_geom_pred:
+                amateur_prompt = (
+                    f"Without seeing the image or any coordinates, guess purely from the object name "
+                    f"'{subj_node.label}' which position best describes it:\n"
+                    f"{options_block}\n"
+                    f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
+                )
+            else:
+                amateur_prompt = (
+                    "Without seeing the image pixels, predict the position of [S] based ONLY on "
+                    f"label '{subj_node.label}' and coarse box {norm_xyxy_to_qwen1000(subj_node.bbox_norm)}:\n"
+                    f"{extra_geom_block}{options_block}\n"
+                    f"Answer with a single uppercase letter ({', '.join(letters)}) only, with no parentheses or extra text:"
+                )
 
         ex_raw = self.vlm.score_option_logits(expert_img, relation_question, letters)
         self.vlm_calls += 1
-        if self.config.enable_gg_crd:
+        use_crd = self.config.enable_gg_crd and effective_alpha > 0.0
+        if use_crd:
             am_raw = self.vlm.score_option_logits(None, amateur_prompt, letters)
             self.vlm_calls += 1
         else:
@@ -683,10 +709,10 @@ class OnDemandHSGGBuilder:
             claimed_predicate=claimed,
             expert_logits=ex_logits,
             amateur_logits=am_logits,
-            alpha=self.config.crd_alpha,
+            alpha=effective_alpha,
             beta=self.config.crd_beta,
             antonym_predicate=get_antonym(claimed),
-            enabled=self.config.enable_gg_crd,
+            enabled=use_crd,
         )
 
     def _evaluate_superlative_candidates(
@@ -791,12 +817,21 @@ class OnDemandHSGGBuilder:
                 break
 
         # Pre-estimate anchor heading once if this is an Ego-centric question.
-        ego_anchors = [c.ref_anchor for c in initial.claims if c.view == "ego" and c.ref_anchor]
+        ego_anchors: list[str] = []
+        if initial.ego_anchor:
+            ego_anchors.append(initial.ego_anchor)
+        for c in initial.claims:
+            if c.ref_anchor and c.ref_anchor not in ego_anchors:
+                ego_anchors.append(c.ref_anchor)
+        default_ego_anchor_node: EntityNode | None = None
         if question.view == "ego" and ego_anchors:
-            anchor_nodes = _lookup_nodes(entities, ego_anchors[0])
-            anchor_primary = _select_primary_node(anchor_nodes)
-            if anchor_primary is not None:
-                cached_ego_heading, cached_ego_crd = self._estimate_ego_heading(image, anchor_primary)
+            for anc_lbl in ego_anchors:
+                anchor_nodes = _lookup_nodes(entities, anc_lbl)
+                anchor_primary = _select_primary_node(anchor_nodes)
+                if anchor_primary is not None:
+                    default_ego_anchor_node = anchor_primary
+                    cached_ego_heading, cached_ego_crd = self._estimate_ego_heading(image, anchor_primary)
+                    break
 
         for claim in initial.claims:
             subj_nodes = _lookup_nodes(entities, claim.subject)
@@ -811,7 +846,9 @@ class OnDemandHSGGBuilder:
             )
             subj_node = _select_primary_node(subj_nodes, hint_bbox_norm=hint_box)
             obj_node = _select_primary_node(obj_nodes)
-            anchor_node = _select_primary_node(anchor_nodes)
+            anchor_node = _select_primary_node(anchor_nodes) or (
+                default_ego_anchor_node if claim.view == "ego" else None
+            )
 
             # For ego claims where obj wasn't explicitly set, bind obj to anchor_node.
             if claim.view == "ego" and obj_node is None and anchor_node is not None and claim.predicate != "facing":
@@ -842,6 +879,13 @@ class OnDemandHSGGBuilder:
                     heading, crd_res = self._estimate_ego_heading(image, subj_node)
                     cached_ego_heading, cached_ego_crd = heading, crd_res
                 claimed_dir = canonicalize_predicate(claim.obj) if claim.obj else heading
+                if claimed_dir not in crd_res.contrastive_probs:
+                    # Free-form facing phrase could not map cleanly -> assign neutral support instead of 0.0
+                    claimed_prob = 0.5
+                    am_prob = 0.5
+                else:
+                    claimed_prob = crd_res.contrastive_probs.get(claimed_dir, 0.0)
+                    am_prob = crd_res.amateur_probs.get(claimed_dir, 0.0)
                 # Re-score claimed direction against cached heading probabilities.
                 gg_crd = ContrastiveRelationScore(
                     claimed_predicate=claimed_dir,
@@ -850,14 +894,10 @@ class OnDemandHSGGBuilder:
                     amateur_probs=crd_res.amateur_probs,
                     contrastive_probs=crd_res.contrastive_probs,
                     best_predicate=crd_res.best_predicate,
-                    claimed_prob=crd_res.contrastive_probs.get(claimed_dir, 0.0),
+                    claimed_prob=claimed_prob,
                     best_prob=crd_res.best_prob,
-                    amateur_claimed_prob=crd_res.amateur_probs.get(claimed_dir, 0.0),
-                    hallucination_gap=round(
-                        crd_res.amateur_probs.get(claimed_dir, 0.0)
-                        - crd_res.contrastive_probs.get(claimed_dir, 0.0),
-                        5,
-                    ),
+                    amateur_claimed_prob=am_prob,
+                    hallucination_gap=round(am_prob - claimed_prob, 5),
                     enabled=crd_res.enabled,
                 )
                 subgraph_triplets.append([subj_node.label, "facing", heading])

@@ -7,13 +7,22 @@ from typing import Any
 
 from PIL import Image
 
-from .checklist import build_initial_checklist_prompt, parse_initial_reasoning
+from .checklist import (
+    build_checklist_extraction_prompt,
+    build_initial_checklist_prompt,
+    build_natural_initial_prompt,
+    parse_answer_from_text,
+    parse_decoupled_stage1,
+    parse_initial_reasoning,
+)
 from .corrector import (
+    reground_target_object,
     reobserve_conflict,
+    reobservations_confirm_initial,
     revise_reasoning_and_answer,
     select_claims_for_reobservation,
 )
-from .geometry import coco_xywh_to_norm_xyxy, compute_iou
+from .geometry import box_area, coco_xywh_to_norm_xyxy, compute_iou
 from .hsgg_evidence import (
     DepthBackend,
     DetectorBackend,
@@ -66,23 +75,37 @@ class HSGGEVPVPipeline:
         t0 = time.perf_counter()
         vlm_calls = 0
 
-        # Stage 1: Initial reasoning + EVPV visual dependency checklist
-        init_prompt = build_initial_checklist_prompt(question)
-        init_raw = self.vlm.generate(image, init_prompt, max_new_tokens=640)
-        vlm_calls += 1
-        initial = parse_initial_reasoning(init_raw, question)
-
-        init_correct, init_iou = _score_against_gt(
-            question, image.size, initial.answer_letter, initial.pred_bbox_norm
-        )
-
-        # Baseline-only shortcut (useful for clean controlled ablation on the same prompt).
+        # Baseline-only shortcut (clean controlled baseline: single natural CoT call only).
         baseline_only = (
             not self.config.enable_garf
             and not self.config.enable_gg_crd
             and not self.config.enable_local_reobserve
             and not self.config.enable_revision
         )
+
+        # Stage 1: Initial reasoning + EVPV visual dependency checklist
+        if self.config.decoupled_stage1:
+            nat_prompt = build_natural_initial_prompt(question)
+            nat_raw = self.vlm.generate(image, nat_prompt, max_new_tokens=640)
+            vlm_calls += 1
+            if baseline_only:
+                initial = parse_decoupled_stage1(nat_raw, "", question)
+            else:
+                _, draft_ans_text = parse_answer_from_text(nat_raw, question.options)
+                chk_prompt = build_checklist_extraction_prompt(question, nat_raw, draft_ans_text)
+                chk_raw = self.vlm.generate(None, chk_prompt, max_new_tokens=512)
+                vlm_calls += 1
+                initial = parse_decoupled_stage1(nat_raw, chk_raw, question)
+        else:
+            init_prompt = build_initial_checklist_prompt(question)
+            init_raw = self.vlm.generate(image, init_prompt, max_new_tokens=640)
+            vlm_calls += 1
+            initial = parse_initial_reasoning(init_raw, question)
+
+        init_correct, init_iou = _score_against_gt(
+            question, image.size, initial.answer_letter, initial.pred_bbox_norm
+        )
+
         if baseline_only or not initial.claims:
             return PipelineTrace(
                 question_id=question.id,
@@ -139,17 +162,18 @@ class HSGGEVPVPipeline:
         conflict_ids = [v.claim_id for v in flagged]
 
         reobservations: list[ReobservationResult] = []
+        revision_aborted = False
         revision_raw = ""
+        reground_raw = ""
         intervened = False
         final_letter = initial.answer_letter
         final_text = initial.answer_text
         final_bbox = initial.pred_bbox_norm
 
         if flagged and self.config.enable_revision:
-            intervened = True
             claim_by_id = {c.claim_id: c for c in initial.claims}
 
-            # Stage 4: Targeted local ROI + SoM re-observation on conflicting relations
+            # Stage 4: Neutral (context-blind) local ROI + SoM re-observation on conflicting relations
             if self.config.enable_local_reobserve:
                 for ver in flagged:
                     claim = claim_by_id[ver.claim_id]
@@ -166,18 +190,53 @@ class HSGGEVPVPipeline:
                     vlm_calls += 1
                     reobservations.append(reobs)
 
-            # Stage 5: Targeted revision & final grounded answer
-            final_letter, final_text, final_bbox, revision_raw = revise_reasoning_and_answer(
-                vlm=self.vlm,
-                image=image,
-                question=question,
-                initial=initial,
-                verifications=verifications,
-                reobservations=reobservations,
-                entities=entities,
-                config=self.config,
-            )
-            vlm_calls += 1
+            # Anti-regression gate: if independent neutral re-observation confirms the initial claim, keep initial answer.
+            if (
+                self.config.enable_local_reobserve
+                and self.config.require_reobs_disagreement
+                and reobservations_confirm_initial(initial.claims, reobservations, verifications, initial, question)
+            ):
+                revision_aborted = True
+            else:
+                intervened = True
+                # Stage 5: Targeted revision & final grounded answer
+                final_letter, final_text, final_bbox, revision_raw = revise_reasoning_and_answer(
+                    vlm=self.vlm,
+                    image=image,
+                    question=question,
+                    initial=initial,
+                    verifications=verifications,
+                    reobservations=reobservations,
+                    entities=entities,
+                    config=self.config,
+                )
+                vlm_calls += 1
+
+                # Step 5b: Dedicated target re-grounding when answer changed, box missing, or multi-instance ambiguity.
+                has_multi_conflict = any(v.conflict_type == "multi_instance_ambiguity" for v in verifications)
+                answer_changed = (final_letter is not None) and (final_letter != initial.answer_letter)
+                if (
+                    self.config.enable_target_reground
+                    and final_text is not None
+                    and (answer_changed or final_bbox is None or has_multi_conflict)
+                ):
+                    regrounded_box, reground_raw = reground_target_object(
+                        vlm=self.vlm,
+                        image=image,
+                        question=question,
+                        answer_text=final_text,
+                        reobservations=reobservations,
+                    )
+                    vlm_calls += 1
+                    if regrounded_box is not None and box_area(regrounded_box) > 1e-4:
+                        final_bbox = regrounded_box
+                elif (
+                    not answer_changed
+                    and not has_multi_conflict
+                    and initial.pred_bbox_norm is not None
+                ):
+                    # Preserve tight initial bbox when revision kept the exact same answer.
+                    final_bbox = initial.pred_bbox_norm
 
         final_correct, final_iou = _score_against_gt(
             question, image.size, final_letter, final_bbox
@@ -200,7 +259,9 @@ class HSGGEVPVPipeline:
             intervened=intervened,
             conflict_claim_ids=conflict_ids,
             reobservations=reobservations,
+            revision_aborted_by_reobs=revision_aborted,
             revision_raw_response=revision_raw,
+            reground_raw_response=reground_raw,
             final_answer_letter=final_letter,
             final_answer_text=final_text,
             final_bbox_norm=final_bbox,
@@ -234,8 +295,14 @@ def make_ablation_config(ablation: str, **overrides: Any) -> PipelineConfig:
         "no_reobserve": {
             "enable_local_reobserve": False,
         },
+        "no_reground": {
+            "enable_target_reground": False,
+        },
         "global_evpv": {
             "verification_mode": "global",
+        },
+        "single_shot_s1": {
+            "decoupled_stage1": False,
         },
     }
     if ablation not in presets:

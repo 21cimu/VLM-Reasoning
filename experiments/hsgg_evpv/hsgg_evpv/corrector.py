@@ -111,7 +111,11 @@ def reobserve_conflict(
     verification: ClaimVerification,
     config: PipelineConfig,
 ) -> ReobservationResult:
-    """Stage 4: Crop high-resolution SoM ROI around conflicting entities and re-observe locally."""
+    """Stage 4: Hypothesis-neutral (context-blind) local ROI + SoM re-observation.
+
+    Deliberately withholds the initial answer and upstream conflict diagnosis so the frozen
+    VLM serves as an independent visual witness rather than echoing a potentially noisy alert.
+    """
     labeled_boxes, legend = _collect_som_boxes(claim, evidence)
     roi = union_box([b for _, b, _ in labeled_boxes], pad=config.roi_padding) if labeled_boxes else [0.0, 0.0, 1.0, 1.0]
     som_img = draw_labeled_boxes_on_crop(image, roi, labeled_boxes) if labeled_boxes else image
@@ -119,27 +123,42 @@ def reobserve_conflict(
     legend_lines = "\n".join(
         f"- [{item['tag']}] ({item['role']}): '{item['label']}', bbox={item['bbox_1000']}, relative_depth={item['depth_median']}"
         for item in legend
-    ) or "- (no pre-localized boxes; inspect the full cropped view)"
+    ) or "- (no pre-localized boxes; inspect the cropped view directly)"
 
     ego_note = (
-        "This relation is evaluated from the [ANCHOR] person's EGO-CENTRIC perspective. "
-        "First verify which direction [ANCHOR] is facing (if facing toward the camera, their LEFT is image RIGHT)."
+        "Evaluate from the [ANCHOR] person's EGO-CENTRIC perspective: first determine which direction "
+        "[ANCHOR] is facing (if facing toward the camera, their LEFT is image RIGHT)."
         if claim.view == "ego"
-        else "Evaluate this relation from the camera/image viewpoint."
+        else "Evaluate from the camera/image viewpoint."
     )
 
+    if claim.predicate in {"closest_to", "farthest_from", "highest", "lowest"}:
+        neutral_task = (
+            f"Compare the marked boxes in this cropped image and objectively determine which marked box "
+            f"best satisfies the relation '{claim.predicate.replace('_', ' ')}' relative to '{claim.obj or 'the image'}'."
+        )
+    elif verification.conflict_type == "multi_instance_ambiguity":
+        neutral_task = (
+            f"Multiple instances of '{claim.subject}' are marked. Objectively determine which marked box "
+            f"satisfies the spatial constraint in the question."
+        )
+    else:
+        neutral_task = (
+            f"Look closely at '{claim.subject}' and '{claim.obj or 'the image'}' in this cropped view "
+            f"and objectively state their true spatial relation."
+        )
+
     prompt = (
-        "You are performing a targeted LOCAL visual re-observation to resolve a detected spatial relation conflict.\n"
-        f"Original Question: {question.stem}\n"
-        f"Conflicting Claim: '{claim.subject}' {claim.predicate} '{claim.obj or ''}' (view={claim.view}).\n"
-        f"Detected Conflict Diagnosis: {verification.evidence_summary}\n"
+        "You are performing an INDEPENDENT, neutral local visual check on a cropped region.\n"
+        f"Question context: {question.stem}\n"
+        f"Task: {neutral_task}\n"
         f"{ego_note}\n\n"
         f"Marked Regions in the Cropped Image:\n{legend_lines}\n\n"
-        "Inspect ONLY the cropped image and boxes carefully, then respond with a single valid JSON object:\n"
+        "Judge strictly from the visible image (do not guess), and respond with a single valid JSON object:\n"
         "{\n"
-        '  "verified_fact": "Clear one-sentence factual observation resolving the conflict",\n'
-        '  "verified_predicate": "true spatial predicate (e.g., left_of, right_of, in_front_of, behind, closest_to, farthest_from, on_left_side, on_right_side)",\n'
-        '  "verified_target_label": "exact label of the entity/option that satisfies the spatial constraint, or null",\n'
+        '  "verified_fact": "Clear one-sentence factual observation from the cropped image",\n'
+        '  "verified_predicate": "observed spatial predicate (e.g., left_of, right_of, in_front_of, behind, closest_to, farthest_from, on_left_side, on_right_side)",\n'
+        '  "verified_target_label": "exact label of the entity/option supported by the cropped image, or null",\n'
         '  "verified_target_tag": "box tag from the legend above (e.g., S1, S2, C1) or null",\n'
         '  "ego_heading": "toward_camera | away_from_camera | facing_left | facing_right | null",\n'
         '  "confidence": 0.9\n'
@@ -150,7 +169,7 @@ def reobserve_conflict(
 
     verified_fact = str(payload.get("verified_fact") or raw.strip()[:240]).strip()
     raw_pred = payload.get("verified_predicate")
-    verified_pred = canonicalize_predicate(str(raw_pred)) if raw_pred not in (None, "", "null") else verification.suggested_predicate
+    verified_pred = canonicalize_predicate(str(raw_pred)) if raw_pred not in (None, "", "null") else None
     raw_target_lbl = payload.get("verified_target_label")
     verified_target_lbl = str(raw_target_lbl).strip() if raw_target_lbl not in (None, "", "null") else None
 
@@ -169,7 +188,9 @@ def reobserve_conflict(
         verified_bbox = qwen1000_to_norm_xyxy(payload["verified_bbox"])
 
     raw_heading = payload.get("ego_heading")
-    ego_heading = str(raw_heading).strip() if raw_heading not in (None, "", "null") else None
+    ego_heading = canonicalize_predicate(str(raw_heading)) if raw_heading not in (None, "", "null") else None
+    if ego_heading not in {"toward_camera", "away_from_camera", "facing_left", "facing_right"}:
+        ego_heading = None
     try:
         conf = float(payload.get("confidence", 0.75))
     except (TypeError, ValueError):
@@ -187,6 +208,93 @@ def reobserve_conflict(
         confidence=max(0.0, min(1.0, conf)),
         raw_response=raw,
     )
+
+
+def reobservations_confirm_initial(
+    claims: Sequence[VisualDependencyClaim],
+    reobservations: Sequence[ReobservationResult],
+    verifications: Sequence[ClaimVerification],
+    initial: InitialReasoningOutput,
+    question: SpatialQuestion,
+) -> bool:
+    """Return True if independent Stage-4 re-observation actually CONFIRMS the initial answer/box.
+
+    Prevents false-positive alerts from overwriting an already-correct answer.
+    """
+    if not reobservations:
+        return False
+    claim_by_id = {c.claim_id: c for c in claims}
+    ver_by_id = {v.claim_id: v for v in verifications}
+    init_opt = question.options.get(initial.answer_letter or "", "").strip().lower()
+
+    for ro in reobservations:
+        claim = claim_by_id.get(ro.claim_id)
+        ver = ver_by_id.get(ro.claim_id)
+        if claim is None or ver is None:
+            return False
+        # Never abort if a hard geometry / ego / multi-instance / superlative conflict wasn't clearly confirmed.
+        if ro.confidence < 0.70:
+            return False
+        if (
+            ver.conflict_type == "ego_perspective_conflict"
+            and ver.p_geom is not None
+            and ver.p_geom <= 0.25
+        ):
+            # Hard ego-flip geometry contradiction should proceed to revision unless heading itself changed.
+            return False
+        if ver.conflict_type == "multi_instance_ambiguity":
+            if (
+                ro.verified_target_bbox_norm is None
+                or initial.pred_bbox_norm is None
+                or compute_iou(ro.verified_target_bbox_norm, initial.pred_bbox_norm) < 0.5
+            ):
+                return False
+            continue
+
+        pred_agrees = (ro.verified_predicate is not None) and (
+            canonicalize_predicate(ro.verified_predicate) == canonicalize_predicate(claim.predicate)
+        )
+        target_agrees = True
+        if ro.verified_target_label and init_opt:
+            ro_t = ro.verified_target_label.strip().lower()
+            target_agrees = (ro_t in init_opt) or (init_opt in ro_t)
+        if not (pred_agrees and target_agrees):
+            return False
+    return True
+
+
+def reground_target_object(
+    vlm: VLMBackend,
+    image: Image.Image,
+    question: SpatialQuestion,
+    answer_text: str,
+    reobservations: Sequence[ReobservationResult],
+) -> tuple[list[float] | None, str]:
+    """Step 5b: Dedicated single-purpose target bbox re-grounding after answer revision."""
+    clean_label = answer_text.split(")", 1)[-1].strip() if ")" in answer_text else answer_text.strip()
+    fact_lines = "\n".join(f"- {r.verified_fact}" for r in reobservations if r.verified_fact)
+    fact_block = f"\nVerified spatial observations:\n{fact_lines}\n" if fact_lines else ""
+    prompt = (
+        f"Locate the EXACT object '{clean_label}' in the image that answers this question:\n"
+        f"Question: {question.stem}\n"
+        f"Selected Answer: {answer_text}\n"
+        f"{fact_block}\n"
+        "If multiple similar objects exist, ground ONLY the specific instance satisfying the spatial relations.\n"
+        "Output ONLY one line with the tight bounding box in [0, 1000] integer coordinates:\n"
+        "Bounding Box: [x1, y1, x2, y2]\n"
+    )
+    raw = vlm.generate(image, prompt, max_new_tokens=96)
+    box = parse_bbox_from_text(raw)
+    if box is None:
+        payload = extract_json_object(raw)
+        if payload:
+            raw_box = payload.get("bounding_box") or payload.get("bbox")
+            if isinstance(raw_box, list) and len(raw_box) == 4:
+                try:
+                    box = qwen1000_to_norm_xyxy([float(v) for v in raw_box])
+                except (TypeError, ValueError):
+                    box = None
+    return box, raw
 
 
 def revise_reasoning_and_answer(

@@ -134,7 +134,9 @@ class InitialReasoningOutput:
     answer_letter: str | None = None
     answer_text: str | None = None
     pred_bbox_norm: list[float] | None = None
+    ego_anchor: str | None = None
     raw_response: str = ""
+    checklist_raw_response: str = ""
     parse_ok: bool = True
 
 
@@ -252,6 +254,7 @@ class PipelineConfig:
     # HSGG hyper-parameters (defaults from HSGG paper Appendix A)
     garf_tau: float = 0.3
     crd_alpha: float = 1.0
+    geometric_crd_alpha: float = 0.3  # Mild language-only contrast on pure geometric predicates
     crd_beta: float = 0.1
     bhep_max_depth: int = 2  # On-demand root + attribute/part level
 
@@ -259,6 +262,7 @@ class PipelineConfig:
     support_threshold: float = 0.65
     conflict_threshold: float = 0.45
     antonym_veto_threshold: float = 0.55
+    geom_protect_threshold: float = 0.80  # Hard verified geometry cannot be overturned by CRD alone
     evpv_gate_tau: float = 0.5
     evpv_gate_beta: float = 10.0
     uncertain_triggers_reobserve: bool = False
@@ -267,13 +271,16 @@ class PipelineConfig:
     max_reobserve_claims: int = 2
     roi_padding: float = 0.10
     snap_bbox_to_verified_entity: bool = True
+    require_reobs_disagreement: bool = True  # Abort revision if neutral re-observation confirms initial claim
 
     # Ablation switches
+    decoupled_stage1: bool = True  # Step 1a natural CoT + Step 1b pure-text checklist extraction
     enable_bhep_attributes: bool = True
     enable_garf: bool = True
     enable_gg_crd: bool = True
     enable_local_reobserve: bool = True
     enable_revision: bool = True
+    enable_target_reground: bool = True  # Step 5b dedicated target bbox re-grounding after revision
     verification_mode: str = "local"  # local | global
 
     def to_dict(self) -> dict[str, Any]:
@@ -300,7 +307,9 @@ class PipelineTrace:
     intervened: bool = False
     conflict_claim_ids: list[str] = field(default_factory=list)
     reobservations: list[ReobservationResult] = field(default_factory=list)
+    revision_aborted_by_reobs: bool = False
     revision_raw_response: str = ""
+    reground_raw_response: str = ""
     final_answer_letter: str | None = None
     final_answer_text: str | None = None
     final_bbox_norm: list[float] | None = None

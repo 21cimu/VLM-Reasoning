@@ -297,7 +297,10 @@ def resolve_or_download_dataset(
         encoding="utf-8",
     )
 
-    required_images = sorted({f"data/images/{r['image_path'].lstrip('/\\')}" for r in selected})
+    lstrip_chars = "/\\"
+    required_images = sorted(
+        {f"data/images/{r['image_path'].lstrip(lstrip_chars)}" for r in selected}
+    )
     missing_images = [rel for rel in required_images if not (effective_data_dir / rel).is_file()]
     if missing_images:
         if offline_only:

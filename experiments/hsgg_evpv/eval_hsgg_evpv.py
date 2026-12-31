@@ -421,7 +421,7 @@ def run_mock_demo(output_dir: Path, ablation: str) -> None:
                     ]
                 }
             )
-        if "targeted LOCAL visual re-observation" in prompt:
+        if "INDEPENDENT, neutral local visual check" in prompt:
             return json.dumps(
                 {
                     "verified_fact": "The electric kettle [C3] on the far left is clearly farthest from the refrigerator.",
@@ -431,6 +431,8 @@ def run_mock_demo(output_dir: Path, ablation: str) -> None:
                     "confidence": 0.95,
                 }
             )
+        if "Locate the EXACT object" in prompt:
+            return "Bounding Box: [50, 458, 200, 667]"
         if "Revise ONLY the conflicting reasoning step" in prompt:
             return json.dumps(
                 {
@@ -439,35 +441,41 @@ def run_mock_demo(output_dir: Path, ablation: str) -> None:
                     "bounding_box": [50, 458, 200, 667],
                 }
             )
-        return json.dumps(
-            {
-                "reasoning_steps": [
-                    {
-                        "step_text": "The floor lamp is on the left side of the image.",
-                        "visual_dependency": {
-                            "type": "position",
-                            "subject": "floor lamp",
-                            "predicate": "on_left_side",
-                            "object": None,
-                            "view": "exo",
-                            "ref_anchor": None,
+        if "extracting an explicit visual premise checklist" in prompt:
+            return json.dumps(
+                {
+                    "view": "exo",
+                    "ego_anchor": None,
+                    "reasoning_steps": [
+                        {
+                            "step_text": "The floor lamp is on the left side of the image.",
+                            "visual_dependency": {
+                                "type": "position",
+                                "subject": "floor lamp",
+                                "predicate": "on_left_side",
+                                "object": None,
+                                "view": "exo",
+                                "ref_anchor": None,
+                            },
                         },
-                    },
-                    {
-                        "step_text": "The floor lamp is the farthest object from the refrigerator.",
-                        "visual_dependency": {
-                            "type": "relation",
-                            "subject": "floor lamp",
-                            "predicate": "farthest_from",
-                            "object": "refrigerator",
-                            "view": "exo",
-                            "ref_anchor": None,
+                        {
+                            "step_text": "The floor lamp is the farthest object from the refrigerator.",
+                            "visual_dependency": {
+                                "type": "relation",
+                                "subject": "floor lamp",
+                                "predicate": "farthest_from",
+                                "object": "refrigerator",
+                                "view": "exo",
+                                "ref_anchor": None,
+                            },
                         },
-                    },
-                ],
-                "answer": "(a) floor lamp",
-                "bounding_box": [360, 200, 440, 750],
-            }
+                    ],
+                }
+            )
+        return (
+            "The floor lamp is on the left side of the image and looks far from the refrigerator.\n"
+            "Answer: (a) floor lamp\n"
+            "Bounding Box: [360, 200, 440, 750]"
         )
 
     def mock_logits(image: Image.Image | None, prompt: str, letters: Sequence[str]) -> dict[str, float]:
@@ -597,10 +605,14 @@ def run_single_ablation_sharded(
     run_cfg["question_count"] = len(selected)
     write_json(out_dir / "config.json", run_cfg)
 
+    stagger_sec = float(os.environ.get("VLM_SHARD_STAGGER_SEC", "0") or "0")
     jobs: list[tuple[Path, subprocess.Popen[Any]]] = []
     shard_dirs: list[Path] = []
     try:
         for rank, dev in enumerate(devices):
+            if rank > 0 and stagger_sec > 0:
+                print(f"[{ablation}] Staggering GPU {dev} launch by {stagger_sec:.0f}s...", flush=True)
+                time.sleep(stagger_sec)
             start = rank * len(selected) // len(devices)
             end = (rank + 1) * len(selected) // len(devices)
             shard = selected[start:end]
@@ -711,7 +723,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--flash-attention", action="store_true")
     p.add_argument(
         "--ablation",
-        choices=("full", "baseline_only", "no_crd", "no_garf", "no_reobserve", "global_evpv"),
+        choices=("full", "baseline_only", "no_crd", "no_garf", "no_reobserve", "no_reground", "global_evpv", "single_shot_s1"),
         default="full",
     )
     p.add_argument(

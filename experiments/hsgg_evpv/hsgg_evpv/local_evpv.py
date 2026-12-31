@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Sequence
 
-from .checklist import canonicalize_predicate, get_antonym
+from .checklist import canonicalize_predicate, get_antonym, is_geometric_predicate
 from .geometry import compute_iou, evaluate_spatial_geometry
 from .schemas import (
     ClaimVerification,
@@ -130,9 +130,13 @@ def verify_claim_with_evidence(
     # 2. Geometric & superlative reliability p_geom
     p_geom: float | None = None
     geom_contradicted = False
+    geom_strongly_supported = False
     if evidence.geometry is not None and evidence.geometry.geom_score is not None:
         p_geom = float(evidence.geometry.geom_score)
         geom_contradicted = evidence.geometry.geom_verdict == "CONTRADICTED"
+        geom_strongly_supported = (
+            evidence.geometry.geom_verdict == "SUPPORTED" and p_geom >= cfg.geom_protect_threshold
+        )
 
     # 3. Contrastive decoding (GG-CRD) or attribute verification score p_crd
     p_crd: float | None = None
@@ -140,6 +144,7 @@ def verify_claim_with_evidence(
     crd_hallucination_veto = False
     suggested_predicate: str | None = None
     suggested_entity: str | None = None
+    geom_protected = is_geometric_predicate(pred) and geom_strongly_supported
 
     if claim.claim_type == "attribute" and evidence.attribute_support is not None:
         p_crd = float(evidence.attribute_support)
@@ -147,16 +152,23 @@ def verify_claim_with_evidence(
         p_crd = float(evidence.gg_crd.claimed_prob)
         if evidence.gg_crd.best_predicate != pred and evidence.gg_crd.best_prob >= 0.50:
             suggested_predicate = evidence.gg_crd.best_predicate
-        if (
-            antonym is not None
-            and evidence.gg_crd.antonym_prob >= cfg.antonym_veto_threshold
-            and evidence.gg_crd.best_predicate == antonym
-        ):
-            crd_antonym_veto = True
-            suggested_predicate = antonym
-        elif evidence.gg_crd.hallucination_gap >= 0.30 and evidence.gg_crd.claimed_prob < 0.35:
-            crd_hallucination_veto = True
-            suggested_predicate = evidence.gg_crd.best_predicate
+        # Geometry Protection: verified 2D/3D/Ego geometry on pure geometric predicates cannot be
+        # overturned by GG-CRD alone (prevents subtracting true geometry from flipping correct answers).
+        if not geom_protected:
+            if (
+                antonym is not None
+                and evidence.gg_crd.antonym_prob >= cfg.antonym_veto_threshold
+                and evidence.gg_crd.best_predicate == antonym
+            ):
+                crd_antonym_veto = True
+                suggested_predicate = antonym
+            elif (
+                not is_geometric_predicate(pred)
+                and evidence.gg_crd.hallucination_gap >= 0.30
+                and evidence.gg_crd.claimed_prob < 0.35
+            ):
+                crd_hallucination_veto = True
+                suggested_predicate = evidence.gg_crd.best_predicate
 
     # Superlative winner suggestion if geometry contradicted the claimed subject.
     if evidence.superlative_ranking and geom_contradicted:
@@ -167,11 +179,15 @@ def verify_claim_with_evidence(
         suggested_entity = f"{alt_node.label} ({alt_node.node_id})"
 
     # 4. Weighted local fusion + local catastrophic-conflict cap
-    weighted_terms: list[tuple[float, float]] = [(0.25, p_entity)]
+    if is_geometric_predicate(pred) and p_geom is not None:
+        w_ent, w_geom, w_crd = 0.25, 0.55, 0.20
+    else:
+        w_ent, w_geom, w_crd = 0.25, 0.35, 0.40
+    weighted_terms: list[tuple[float, float]] = [(w_ent, p_entity)]
     if p_geom is not None:
-        weighted_terms.append((0.40, p_geom))
+        weighted_terms.append((w_geom, p_geom))
     if p_crd is not None:
-        weighted_terms.append((0.35, p_crd))
+        weighted_terms.append((w_crd, p_crd))
     total_w = sum(w for w, _ in weighted_terms)
     reliability_p = sum(w * s for w, s in weighted_terms) / max(total_w, 1e-9)
 

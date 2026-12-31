@@ -253,3 +253,67 @@ def test_local_evpv_catches_3hop_conflict_that_global_evpv_misses() -> None:
     assert ver_vague.reliability_p == 0.5
     assert ver_vague.local_gate_alpha == 0.5
     assert ver_vague.status == "UNCERTAIN"
+
+
+def test_geometry_protection_prevents_gg_crd_from_flipping_verified_geometry() -> None:
+    # Mirrors real regression id=4043: geom=0.90 strongly supports farthest_from,
+    # while noisy CRD strongly favors antonym closest_to. Must STAY SUPPORTED!
+    claim = VisualDependencyClaim(
+        claim_id="c1",
+        step_index=1,
+        claim_type="relation",
+        subject="laptop on desk",
+        predicate="farthest_from",
+        obj="lying person",
+        view="exo",
+    )
+    ev = RelationEvidence(
+        claim_id="c1",
+        subject_nodes=[EntityNode(node_id="e1", label="laptop on desk", bbox_norm=[0.1, 0.2, 0.3, 0.4], confidence=0.90)],
+        object_nodes=[EntityNode(node_id="e2", label="lying person", bbox_norm=[0.7, 0.5, 0.9, 0.9], confidence=0.90)],
+        geometry=PairGeometryEvidence(
+            d_2d=0.6, d_depth=0.4, d_raw=1.0, scale_factor=0.6, d_final=0.6,
+            tau=0.3, passed_garf=False, dx=-0.6, dy=-0.3, dz=0.4,
+            geom_score=0.90, geom_verdict="SUPPORTED", geom_reason="ranks #1 for farthest_from",
+        ),
+        gg_crd=ContrastiveRelationScore(
+            claimed_predicate="farthest_from",
+            candidate_predicates=["closest_to", "farthest_from", "intermediate_distance"],
+            expert_probs={"closest_to": 0.4, "farthest_from": 0.5, "intermediate_distance": 0.1},
+            amateur_probs={"closest_to": 0.05, "farthest_from": 0.95, "intermediate_distance": 0.0},
+            contrastive_probs={"closest_to": 0.99, "farthest_from": 0.01, "intermediate_distance": 0.0},
+            best_predicate="closest_to",
+            claimed_prob=0.01,
+            best_prob=0.99,
+            amateur_claimed_prob=0.95,
+            hallucination_gap=0.94,
+            antonym_prob=0.99,
+        ),
+    )
+    ver = verify_claim_with_evidence(claim, ev, PipelineConfig())
+    assert ver.status == "SUPPORTED"
+    assert ver.conflict_type is None
+    assert ver.reliability_p >= 0.70
+
+    # Verify heading canonicalization handles natural phrasings (fixes id=2848 false conflict).
+    from hsgg_evpv.checklist import canonicalize_predicate
+
+    assert canonicalize_predicate("facing the camera") == "toward_camera"
+    assert canonicalize_predicate("facing away from the camera") == "away_from_camera"
+    assert canonicalize_predicate("facing left") == "facing_left"
+    assert canonicalize_predicate("facing right") == "facing_right"
+
+
+def test_natural_cot_parser_prefers_last_answer_and_last_bbox() -> None:
+    from hsgg_evpv.checklist import parse_answer_from_text, parse_bbox_from_text
+
+    cot = (
+        "Option (a) floor lamp is at [360, 200, 440, 750], and (b) table is at [520, 460, 720, 820]. "
+        "Comparing distances, (c) electric kettle is farthest.\n"
+        "Final choice: (c) electric kettle at [50, 458, 200, 667]."
+    )
+    opts = {"a": "floor lamp", "b": "table", "c": "electric kettle", "d": "gas stove"}
+    letter, text = parse_answer_from_text(cot, opts)
+    assert letter == "c"
+    assert text == "(c) electric kettle"
+    assert parse_bbox_from_text(cot) == [0.05, 0.458, 0.2, 0.667]

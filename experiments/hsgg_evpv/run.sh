@@ -31,6 +31,7 @@ Optional environment variables:
   MHS_ABLATIONS=baseline_only,full          (in 'all' mode: ablations for stage 3)
   VLM_ROOT_DIR=/home/ubuntu/vLM-reasoning   (workspace root for runs/)
   VLM_GPU_COUNT=4                           (max GPUs to shard across)
+  VLM_SHARD_STAGGER_SEC=30                  (optional delay between GPU shard launches)
   RESUME_DIR=/path/to/existing/result_dir   (resume an interrupted run/suite/all)
   OFFLINE_ONLY=1                            (never contact HF; require pre-staged assets)
   SKIP_PIP_INSTALL=1                        (use pre-installed PYTHON_BIN as-is)
