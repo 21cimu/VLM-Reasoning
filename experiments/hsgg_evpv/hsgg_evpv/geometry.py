@@ -308,7 +308,7 @@ def compute_3d_proxy_distance(
     box_b: Sequence[float],
     z_b: float | None,
     image_size: tuple[int, int] = (1000, 1000),
-    depth_weight: float = 1.2,
+    depth_weight: float = 0.85,
 ) -> float:
     """Proxy 3D distance combining aspect-normalized 2D separation and relative depth."""
     w = max(float(image_size[0]), 1.0)

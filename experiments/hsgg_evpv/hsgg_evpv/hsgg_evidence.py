@@ -611,7 +611,7 @@ class OnDemandHSGGBuilder:
         extra_geom_lines: list[str] = []
         extra_geom_2d_lines: list[str] = []
         seen_ids = {subj_node.node_id} | ({obj_node.node_id} if obj_node is not None else set())
-        if claimed in {"closest_to", "farthest_from", "highest", "lowest"}:
+        if claimed in {"closest_to", "farthest_from", "closer_to", "farther_from", "highest", "lowest"}:
             c_idx = 0
             for cnode in competing_nodes:
                 if cnode.node_id in seen_ids:
@@ -731,8 +731,15 @@ class OnDemandHSGGBuilder:
         entities: dict[str, list[EntityNode]],
         ref_node: EntityNode | None,
         image_size: tuple[int, int],
+        prereq_filters: Sequence[tuple[str, EntityNode | None, str, str | None]] = (),
+        delta_z: float = 1.0,
     ) -> tuple[list[dict[str, Any]], float | None, str, str]:
-        """Rank candidate entities for closest_to / farthest_from / highest / lowest."""
+        """Rank candidate entities for closest/farthest/closer/farther/highest/lowest.
+
+        Respects Hop-1 prerequisite spatial filters (e.g., on_left_side, ego right_of) so a
+        candidate on the wrong side of the scene cannot steal rank #1 and falsely contradict
+        the true multi-hop answer.
+        """
         candidates = claim.candidates or []
         ranking: list[dict[str, Any]] = []
         pred = canonicalize_predicate(claim.predicate)
@@ -743,7 +750,7 @@ class OnDemandHSGGBuilder:
                 continue
             node = _select_primary_node(nodes)
             assert node is not None
-            if pred in {"closest_to", "farthest_from"}:
+            if pred in {"closest_to", "farthest_from", "closer_to", "farther_from"}:
                 if ref_node is None:
                     continue
                 metric = compute_3d_proxy_distance(
@@ -754,6 +761,26 @@ class OnDemandHSGGBuilder:
                 metric = cy  # smaller cy = higher in image
             else:
                 continue
+
+            # Check prerequisite Hop-1 spatial filters (if any) on this candidate.
+            violates_prereq = False
+            for f_pred, f_ref_node, f_view, f_heading in prereq_filters:
+                fg = evaluate_spatial_geometry(
+                    predicate=f_pred,
+                    subj_box=node.bbox_norm,
+                    obj_box=f_ref_node.bbox_norm if f_ref_node is not None else None,
+                    subj_z=node.depth_median,
+                    obj_z=f_ref_node.depth_median if f_ref_node is not None else None,
+                    view=f_view,
+                    ego_heading=f_heading,
+                    image_size=image_size,
+                    delta_z=delta_z,
+                    tau=self.config.garf_tau,
+                )
+                if fg.geom_verdict == "CONTRADICTED":
+                    violates_prereq = True
+                    break
+
             ranking.append(
                 {
                     "label": cand_lbl,
@@ -761,38 +788,66 @@ class OnDemandHSGGBuilder:
                     "bbox_norm": node.bbox_norm,
                     "depth_median": node.depth_median,
                     "metric": round(metric, 5),
+                    "passes_prereq": not violates_prereq,
                 }
             )
 
         if len(ranking) < 2:
             return ranking, None, "NEUTRAL", "fewer than 2 localized candidates for superlative ranking"
 
-        reverse = pred in {"farthest_from", "lowest"}
-        ranking.sort(key=lambda item: item["metric"], reverse=reverse)
-        best = ranking[0]
-        second = ranking[1]
+        # Multi-hop filter: if >= 2 candidates satisfy Hop-1 filters (or >= 1 and includes claimed),
+        # restrict superlative comparison to the prerequisite-compliant subset.
+        compliant = [r for r in ranking if r["passes_prereq"]]
+        active_pool = compliant if len(compliant) >= 2 else ranking
+
+        reverse = pred in {"farthest_from", "farther_from", "lowest"}
+        active_pool.sort(key=lambda item: item["metric"], reverse=reverse)
+        # Keep compliant candidates first in the returned ranking for transparent diagnostics.
+        non_compliant = [r for r in ranking if not r["passes_prereq"]]
+        non_compliant.sort(key=lambda item: item["metric"], reverse=reverse)
+        ordered_ranking = (
+            active_pool + non_compliant if active_pool is compliant else active_pool
+        )
+
+        best = active_pool[0]
+        second = active_pool[1] if len(active_pool) >= 2 else best
         subj_key = _normalize_label_key(claim.subject)
         subj_entry = next(
-            (r for r in ranking if _normalize_label_key(r["label"]) == subj_key or subj_key in _normalize_label_key(r["label"])),
+            (
+                r
+                for r in ordered_ranking
+                if _normalize_label_key(r["label"]) == subj_key
+                or subj_key in _normalize_label_key(r["label"])
+                or _normalize_label_key(r["label"]) in subj_key
+            ),
             None,
         )
         if subj_entry is None:
-            return ranking, 0.35, "NEUTRAL", f"claimed subject '{claim.subject}' not in localized superlative ranking"
+            return ordered_ranking, 0.35, "NEUTRAL", f"claimed subject '{claim.subject}' not in localized superlative ranking"
+
+        if active_pool is compliant and not subj_entry["passes_prereq"]:
+            return (
+                ordered_ranking,
+                0.20,
+                "CONTRADICTED",
+                f"'{claim.subject}' violates prerequisite spatial filter; compliant leader for {pred} is '{best['label']}' ({best['metric']:.3f})",
+            )
 
         gap = abs(best["metric"] - subj_entry["metric"])
         margin_top2 = abs(best["metric"] - second["metric"])
         if best["label"] == subj_entry["label"]:
-            score = 0.90 if margin_top2 >= 0.04 else 0.72
-            return ranking, score, "SUPPORTED", f"'{claim.subject}' ranks #1 for {pred} (metric={best['metric']:.3f})"
-        if gap >= 0.04:
-            score = max(0.08, 0.30 - 0.5 * gap)
+            score = 0.90 if margin_top2 >= 0.06 else 0.74
+            return ordered_ranking, score, "SUPPORTED", f"'{claim.subject}' ranks #1 for {pred} (metric={best['metric']:.3f})"
+        # Calibrated margin (0.08) avoids false contradictions from small monocular relative-depth noise.
+        if gap >= 0.08:
+            score = max(0.08, 0.28 - 0.4 * gap)
             return (
-                ranking,
+                ordered_ranking,
                 round(score, 4),
                 "CONTRADICTED",
                 f"geometry ranks '{best['label']}' ({best['metric']:.3f}) ahead of '{claim.subject}' ({subj_entry['metric']:.3f}) for {pred}",
             )
-        return ranking, 0.50, "NEUTRAL", f"close tie between '{best['label']}' and '{claim.subject}' for {pred}"
+        return ordered_ranking, 0.50, "NEUTRAL", f"close tie between '{best['label']}' and '{claim.subject}' for {pred} (gap={gap:.3f})"
 
     def build_evidence(
         self,
@@ -842,6 +897,37 @@ class OnDemandHSGGBuilder:
                     default_ego_anchor_node = anchor_primary
                     cached_ego_heading, cached_ego_crd = self._estimate_ego_heading(image, anchor_primary)
                     break
+
+        # Collect Hop-1 directional/positional filter claims on the target answer so superlative
+        # ranking evaluates ONLY candidates satisfying prerequisite multi-hop constraints.
+        prereq_filter_preds = {
+            "on_left_side",
+            "on_right_side",
+            "on_top_side",
+            "on_bottom_side",
+            "left_of",
+            "right_of",
+            "above",
+            "below",
+            "in_front_of",
+            "behind",
+        }
+        prereq_filters: list[tuple[str, EntityNode | None, str, str | None]] = []
+        chosen_opt_key = _normalize_label_key(
+            question.options.get(initial.answer_letter or "", "")
+        )
+        for c in initial.claims:
+            cp = canonicalize_predicate(c.predicate)
+            if cp not in prereq_filter_preds:
+                continue
+            # Only apply as candidate filter when the claim constrains the target option (or ego anchor).
+            c_subj_key = _normalize_label_key(c.subject)
+            if chosen_opt_key and c_subj_key != chosen_opt_key and c_subj_key not in chosen_opt_key and chosen_opt_key not in c_subj_key:
+                continue
+            f_ref = _select_primary_node(_lookup_nodes(entities, c.obj)) if c.obj else None
+            if f_ref is None and c.view == "ego":
+                f_ref = _select_primary_node(_lookup_nodes(entities, c.ref_anchor)) or default_ego_anchor_node
+            prereq_filters.append((cp, f_ref, c.view, cached_ego_heading))
 
         for claim in initial.claims:
             subj_nodes = _lookup_nodes(entities, claim.subject)
@@ -931,10 +1017,15 @@ class OnDemandHSGGBuilder:
                         tau=self.config.garf_tau,
                     )
 
-                if claim.predicate in {"closest_to", "farthest_from", "highest", "lowest"}:
+                if claim.predicate in {"closest_to", "farthest_from", "closer_to", "farther_from", "highest", "lowest"}:
                     ref_for_rank = obj_node or anchor_node
                     superlative_ranking, sup_score, sup_verdict, sup_reason = self._evaluate_superlative_candidates(
-                        claim, entities, ref_for_rank, image.size
+                        claim,
+                        entities,
+                        ref_for_rank,
+                        image.size,
+                        prereq_filters=prereq_filters,
+                        delta_z=delta_z,
                     )
                     if geometry is not None and sup_score is not None:
                         geometry.geom_score = sup_score

@@ -523,3 +523,92 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
     assert trace.intervened is True
     assert trace.final_mcq_correct is True
     assert trace.final_iou is not None and trace.final_iou >= 0.95
+
+
+def test_multihop_prereq_filter_prevents_wrong_side_candidate_from_stealing_superlative() -> None:
+    # Real 2-Hop scenario: "Which object ON THE LEFT SIDE of the image is FARTHEST from the refrigerator?"
+    # Refrigerator is on center-left (x=0.40); gas stove is on RIGHT side (x=0.92, farther from fridge,
+    # BUT violates Hop-1 on_left_side!); kettle is on far LEFT (x=0.08, TRUE answer!).
+    # Without Hop-1 prerequisite filtering, gas stove steals rank #1 and falsely flags kettle as CONFLICT!
+    q = SpatialQuestion.from_row(
+        {
+            "id": 27520,
+            "image_path": "multihop_filter.jpg",
+            "view": "exo",
+            "hop": "2hop",
+            "question": (
+                "Which object on the left side of the image is farthest from the refrigerator? "
+                "<choice>(a) floor lamp, (b) kettle, (c) gas stove</choice>"
+            ),
+            "answer": "(b) kettle",
+            "bbox": [32.0, 216.0, 64.0, 96.0],  # norm [0.05, 0.45, 0.15, 0.65]
+        }
+    )
+
+    def gen(_img: Image.Image | None, prompt: str) -> str:
+        if "extracting an explicit visual premise checklist" in prompt:
+            return json.dumps(
+                {
+                    "view": "exo",
+                    "ego_anchor": None,
+                    "reasoning_steps": [
+                        {
+                            "step_text": "The kettle is on the left side of the image.",
+                            "visual_dependency": {
+                                "type": "position",
+                                "subject": "kettle",
+                                "predicate": "on_left_side",
+                                "object": None,
+                                "view": "exo",
+                            },
+                        },
+                        {
+                            "step_text": "Among left-side objects, the kettle is farthest from the refrigerator.",
+                            "visual_dependency": {
+                                "type": "relation",
+                                "subject": "kettle",
+                                "predicate": "farthest_from",
+                                "object": "refrigerator",
+                                "view": "exo",
+                            },
+                        },
+                    ],
+                }
+            )
+        if "Locate every visible instance" in prompt:
+            return json.dumps(
+                {
+                    "entities": [
+                        {"label": "refrigerator", "instances": [{"bbox": [360, 150, 480, 850], "confidence": 0.95}]},
+                        {"label": "floor lamp", "instances": [{"bbox": [250, 250, 320, 750], "confidence": 0.92}]},
+                        {"label": "kettle", "instances": [{"bbox": [50, 450, 150, 650], "confidence": 0.95}]},
+                        {"label": "gas stove", "instances": [{"bbox": [850, 450, 980, 800], "confidence": 0.95}]},
+                    ]
+                }
+            )
+        if "INDEPENDENT, neutral local visual check" in prompt or "Revise ONLY" in prompt:
+            raise AssertionError("True multi-hop answer must NOT be falsely flagged when wrong-side gas stove is excluded!")
+        return "Kettle is on the left and farthest from the refrigerator.\nAnswer: (b) kettle\nBounding Box: [50, 450, 150, 650]"
+
+    def logits(_img: Image.Image | None, prompt: str, letters: Sequence[str]) -> dict[str, float]:
+        if "on the left side of the image" in prompt:
+            return {ltr: (2.5 if ltr == "A" else -1.0) for ltr in letters}
+        # For farthest_from: B is 'farthest_from'
+        return {ltr: (2.5 if ltr == "B" else -1.0) for ltr in letters}
+
+    depth = MockDepthBackend(
+        default_depth=0.5,
+        box_depths=[
+            ([0.36, 0.15, 0.48, 0.85], 0.40),
+            ([0.25, 0.25, 0.32, 0.75], 0.42),
+            ([0.05, 0.45, 0.15, 0.65], 0.50),
+            ([0.85, 0.45, 0.98, 0.80], 0.95),  # gas stove much farther in 3D, but on RIGHT side!
+        ],
+    )
+    pipe = HSGGEVPVPipeline(MockVLMBackend(gen, logits), depth_backend=depth, config=make_ablation_config("full"))
+    trace = pipe.run_one(q, _blank_image())
+
+    assert trace.intervened is False
+    assert trace.conflict_claim_ids == []
+    assert trace.final_mcq_correct is True
+    assert trace.final_iou is not None and trace.final_iou >= 0.95

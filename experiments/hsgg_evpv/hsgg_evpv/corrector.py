@@ -92,7 +92,7 @@ def _collect_som_boxes(
         _add("ANCHOR", "ego_anchor", evidence.anchor_node)
 
     # For superlative / candidate comparison conflicts, include all localized option candidates.
-    if claim.predicate in {"closest_to", "farthest_from", "highest", "lowest"}:
+    if claim.predicate in {"closest_to", "farthest_from", "closer_to", "farther_from", "highest", "lowest"}:
         cand_idx = 0
         for cand_lbl, nodes in evidence.candidate_nodes.items():
             for node in nodes[:1]:
@@ -132,7 +132,7 @@ def reobserve_conflict(
         else "Evaluate from the camera/image viewpoint."
     )
 
-    if claim.predicate in {"closest_to", "farthest_from", "highest", "lowest"}:
+    if claim.predicate in {"closest_to", "farthest_from", "closer_to", "farther_from", "highest", "lowest"}:
         neutral_task = (
             f"Compare the marked boxes in this cropped image and objectively determine which marked box "
             f"best satisfies the relation '{claim.predicate.replace('_', ' ')}' relative to '{claim.obj or 'the image'}'."

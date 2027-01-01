@@ -782,7 +782,7 @@ def _parse_dependency_item(
     cands = raw_dep.get("candidates")
     if isinstance(cands, list) and cands:
         candidates = [str(c).strip() for c in cands if str(c).strip()]
-    elif predicate in {"closest_to", "farthest_from", "highest", "lowest"}:
+    elif predicate in {"closest_to", "farthest_from", "closer_to", "farther_from", "highest", "lowest"}:
         candidates = list(question.options.values())
     else:
         candidates = []
