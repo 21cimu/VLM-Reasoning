@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Sequence
 
-from .checklist import canonicalize_predicate, get_antonym, is_geometric_predicate
+from .checklist import canonicalize_predicate, get_antonym, is_camera_viewer, is_geometric_predicate
 from .geometry import compute_iou, evaluate_spatial_geometry
 from .schemas import (
     ClaimVerification,
@@ -104,9 +104,26 @@ def verify_claim_with_evidence(
             evidence_summary="Unclassifiable claim assigned neutral support p=0.50 (EVPV Appendix B.1)",
         )
 
+    # Camera-self subjects ("I", "the viewer") refer to the camera frame, not a detectable scene object.
+    if is_camera_viewer(claim.subject):
+        return ClaimVerification(
+            claim_id=claim.claim_id,
+            step_index=claim.step_index,
+            predicate=pred,
+            p_entity=0.85,
+            p_geom=None,
+            p_crd=None,
+            reliability_p=0.85,
+            local_gate_alpha=compute_evpv_gate(0.85, tau=cfg.evpv_gate_tau, beta=cfg.evpv_gate_beta),
+            status="SUPPORTED",
+            evidence_summary="Camera-self viewpoint subject uses camera forward frame directly",
+        )
+
     # 1. Entity grounding reliability p_entity
+    camera_ref = is_camera_viewer(claim.obj) or (claim.obj is None and is_camera_viewer(claim.ref_anchor))
     needs_object = (
         claim.claim_type != "attribute"
+        and not camera_ref
         and pred not in {"on_left_side", "on_right_side", "on_top_side", "on_bottom_side", "highest", "lowest", "facing"}
     )
     multi_conflict = False

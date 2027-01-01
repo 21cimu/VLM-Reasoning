@@ -317,3 +317,67 @@ def test_natural_cot_parser_prefers_last_answer_and_last_bbox() -> None:
     assert letter == "c"
     assert text == "(c) electric kettle"
     assert parse_bbox_from_text(cot) == [0.05, 0.458, 0.2, 0.667]
+
+
+def test_compact_localization_and_truncation_salvage() -> None:
+    from hsgg_evpv.hsgg_evidence import parse_entity_localization
+
+    labels = ["mug", "lamp", "book"]
+    # 1. Compact format + single flat box tolerance
+    compact = '{"mug": [[100, 400, 250, 600]], "lamp": [[260, 350, 380, 650], [700, 300, 820, 600]], "book": [500, 400, 650, 600]}'
+    parsed = parse_entity_localization(compact, labels)
+    assert len(parsed["mug"]) == 1 and parsed["mug"][0]["bbox_norm"] == [0.1, 0.4, 0.25, 0.6]
+    assert len(parsed["lamp"]) == 2
+    assert len(parsed["book"]) == 1 and parsed["book"][0]["bbox_norm"] == [0.5, 0.4, 0.65, 0.6]
+
+    # 2. Truncated output cut off mid-entry at max_new_tokens -> must salvage all complete entries
+    truncated = '{"mug": [[100, 400, 250, 600]], "lamp": [[260, 350, 380, 650]], "book": [[500, 40'
+    salvaged = parse_entity_localization(truncated, labels)
+    assert len(salvaged["mug"]) == 1 and salvaged["mug"][0]["bbox_norm"] == [0.1, 0.4, 0.25, 0.6]
+    assert len(salvaged["lamp"]) == 1 and salvaged["lamp"][0]["bbox_norm"] == [0.26, 0.35, 0.38, 0.65]
+    assert salvaged["book"] == []
+
+
+def test_binary_on_left_right_side_normalizes_to_relative_predicate() -> None:
+    q = SpatialQuestion.from_row(
+        {
+            "id": 2053,
+            "image_path": "kitchen.jpg",
+            "view": "exo",
+            "hop": "2hop",
+            "question": "Which object on the left of the person is on the left side of the image? <choice>(a) cabinet, (b) stove</choice>",
+            "answer": "(a) cabinet",
+            "bbox": [10.0, 20.0, 50.0, 50.0],
+        }
+    )
+    raw = json.dumps(
+        {
+            "reasoning_steps": [
+                {
+                    "step_text": "The cabinet is on the left side of the person.",
+                    "visual_dependency": {
+                        "type": "position",
+                        "subject": "cabinet",
+                        "predicate": "on_left_side",
+                        "object": "person",
+                        "view": "exo",
+                    },
+                },
+                {
+                    "step_text": "The cabinet is on the left side of the image.",
+                    "visual_dependency": {
+                        "type": "position",
+                        "subject": "cabinet",
+                        "predicate": "on_left_side",
+                        "object": "the image",
+                        "view": "exo",
+                    },
+                },
+            ],
+            "answer": "(a) cabinet",
+            "bounding_box": [100, 200, 300, 500],
+        }
+    )
+    out = parse_initial_reasoning(raw, q)
+    assert out.claims[0].predicate == "left_of"
+    assert out.claims[1].predicate == "on_left_side"

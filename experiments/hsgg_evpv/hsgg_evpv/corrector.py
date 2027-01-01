@@ -309,6 +309,7 @@ def revise_reasoning_and_answer(
     reobservations: Sequence[ReobservationResult],
     entities: dict[str, list[EntityNode]],
     config: PipelineConfig,
+    evidences: Sequence[RelationEvidence] = (),
 ) -> tuple[str | None, str | None, list[float] | None, str]:
     """Stage 5: Revise only conflicting steps using verified local evidence and output final answer+bbox."""
     options_str = ", ".join(f"({k}) {v}" for k, v in sorted(question.options.items()))
@@ -320,6 +321,21 @@ def revise_reasoning_and_answer(
         f"  - [{v.status}] claim {v.claim_id} (step {v.step_index}, p={v.reliability_p:.2f}): {v.evidence_summary}"
         for v in verifications
     )
+    ranking_lines: list[str] = []
+    for ev in evidences:
+        if ev.superlative_ranking:
+            ranked_str = ", ".join(
+                f"{idx}. {item['label']} (d={item['metric']:.3f}"
+                + (", violates_filter" if item.get("passes_prereq") is False else "")
+                + ")"
+                for idx, item in enumerate(ev.superlative_ranking, start=1)
+            )
+            ranking_lines.append(f"  - 3D metric ranking ({ev.claim_id}): {ranked_str}")
+    ranking_block = (
+        "\nHSGG 3D Metric Rankings:\n" + "\n".join(ranking_lines) + "\n"
+        if ranking_lines
+        else ""
+    )
     reobs_lines = "\n".join(
         f"  - Re-observed {r.claim_id}: {r.verified_fact}"
         + (f" | verified_predicate={r.verified_predicate}" if r.verified_predicate else "")
@@ -330,7 +346,7 @@ def revise_reasoning_and_answer(
             else ""
         )
         for r in reobservations
-    ) or "  - (no local crop re-observation enabled; rely on HSGG geometric & contrastive diagnostics above)"
+    ) or "  - (rely on HSGG geometric, 3D ranking, and contrastive diagnostics above)"
 
     prompt = (
         "You previously answered a multi-hop spatial question, and local visual verification detected conflicts.\n"
@@ -340,7 +356,8 @@ def revise_reasoning_and_answer(
         f"Initial Reasoning:\n{init_steps_str}\n"
         f"Initial Answer: {initial.answer_text} | Initial BBox: "
         f"{norm_xyxy_to_qwen1000(initial.pred_bbox_norm) if initial.pred_bbox_norm else None}\n\n"
-        f"Local HSGG + EVPV Verification Diagnostics:\n{ver_lines}\n\n"
+        f"Local HSGG + EVPV Verification Diagnostics:\n{ver_lines}\n"
+        f"{ranking_block}\n"
         f"Targeted Local Re-observation Evidence:\n{reobs_lines}\n\n"
         "Return ONLY a single valid JSON object:\n"
         "{\n"

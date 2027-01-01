@@ -441,7 +441,7 @@ def evaluate_spatial_geometry(
                 return geom
             if dz is not None:
                 signed = (-dz) if predicate == "in_front_of" else (+dz)
-                score, verdict = _directional_score(signed, margin=0.04)
+                score, verdict = _directional_score(signed, margin=0.08)
                 geom.geom_score, geom.geom_verdict = score, verdict
                 geom.geom_reason = f"ego(toward_camera) depth: dz={dz:+.3f} for {predicate}"
                 return geom
@@ -455,7 +455,7 @@ def evaluate_spatial_geometry(
                 return geom
             if dz is not None:
                 signed = (+dz) if predicate == "in_front_of" else (-dz)
-                score, verdict = _directional_score(signed, margin=0.04)
+                score, verdict = _directional_score(signed, margin=0.08)
                 geom.geom_score, geom.geom_verdict = score, verdict
                 geom.geom_reason = f"ego(away_from_camera) depth: dz={dz:+.3f} for {predicate}"
                 return geom
@@ -473,7 +473,7 @@ def evaluate_spatial_geometry(
                 # For facing_left: left is -dz (closer); for facing_right: left is +dz (farther).
                 left_signed = (-dz) if ego_heading == "facing_left" else (+dz)
                 signed = left_signed if predicate == "left_of" else -left_signed
-                score, verdict = _directional_score(signed, margin=0.04)
+                score, verdict = _directional_score(signed, margin=0.08)
                 geom.geom_score, geom.geom_verdict = score, verdict
                 geom.geom_reason = f"ego({ego_heading}) depth left/right: dz={dz:+.3f} for {predicate}"
                 return geom
@@ -496,7 +496,7 @@ def evaluate_spatial_geometry(
         return geom
     if predicate == "in_front_of":
         if dz is not None:
-            score, verdict = _directional_score(-dz, margin=0.04)
+            score, verdict = _directional_score(-dz, margin=0.08)
             geom.geom_score, geom.geom_verdict = score, verdict
             geom.geom_reason = f"exo dz={dz:+.3f} (negative means closer/in_front_of)"
             return geom
@@ -506,7 +506,7 @@ def evaluate_spatial_geometry(
         return geom
     if predicate == "behind":
         if dz is not None:
-            score, verdict = _directional_score(dz, margin=0.04)
+            score, verdict = _directional_score(dz, margin=0.08)
             geom.geom_score, geom.geom_verdict = score, verdict
             geom.geom_reason = f"exo dz={dz:+.3f} (positive means farther/behind)"
             return geom

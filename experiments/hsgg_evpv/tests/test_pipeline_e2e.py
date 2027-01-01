@@ -211,15 +211,15 @@ def test_e2e_3hop_ego_perspective_conflict_repaired_with_reground() -> None:
 
 
 def test_neutral_reobservation_aborts_false_positive_revision() -> None:
-    # Suppose noisy depth triggers a false superlative_conflict, but neutral Stage-4 visual check
-    # confirms the initial answer '(a) mug' really is closest -> MUST abort Stage 5 and avoid regression!
+    # When optional require_reobs_disagreement=True is enabled and noisy depth triggers a false
+    # geometry_conflict on in_front_of, neutral Stage-4 visual check confirming initial answer aborts Stage 5.
     q = SpatialQuestion.from_row(
         {
             "id": 55,
             "image_path": "abort.jpg",
             "view": "exo",
             "hop": "2hop",
-            "question": "Which object is closest to the lamp? <choice>(a) mug, (b) book</choice>",
+            "question": "Which object is in front of the lamp? <choice>(a) mug, (b) book</choice>",
             "answer": "(a) mug",
             "bbox": [64.0, 192.0, 96.0, 96.0],  # norm [0.10, 0.40, 0.25, 0.60]
         }
@@ -233,11 +233,11 @@ def test_neutral_reobservation_aborts_false_positive_revision() -> None:
                     "ego_anchor": None,
                     "reasoning_steps": [
                         {
-                            "step_text": "The mug is closest to the lamp.",
+                            "step_text": "The mug is in front of the lamp.",
                             "visual_dependency": {
                                 "type": "relation",
                                 "subject": "mug",
-                                "predicate": "closest_to",
+                                "predicate": "in_front_of",
                                 "object": "lamp",
                                 "view": "exo",
                             },
@@ -248,19 +248,17 @@ def test_neutral_reobservation_aborts_false_positive_revision() -> None:
         if "Locate every visible instance" in prompt:
             return json.dumps(
                 {
-                    "entities": [
-                        {"label": "mug", "instances": [{"bbox": [100, 400, 250, 600], "confidence": 0.95}]},
-                        {"label": "lamp", "instances": [{"bbox": [260, 350, 380, 650], "confidence": 0.95}]},
-                        {"label": "book", "instances": [{"bbox": [390, 400, 500, 600], "confidence": 0.90}]},
-                    ]
+                    "mug": [[100, 400, 250, 600]],
+                    "lamp": [[260, 350, 380, 650]],
+                    "book": [[390, 400, 500, 600]],
                 }
             )
         if "INDEPENDENT, neutral local visual check" in prompt:
-            # Neutral second-eye confirms mug really IS closest!
+            # Neutral second-eye confirms mug really IS in front of the lamp!
             return json.dumps(
                 {
-                    "verified_fact": "The mug [S1] sits right next to the lamp and is closest.",
-                    "verified_predicate": "closest_to",
+                    "verified_fact": "The mug [S1] is clearly in front of the lamp.",
+                    "verified_predicate": "in_front_of",
                     "verified_target_label": "mug",
                     "verified_target_tag": "S1",
                     "confidence": 0.92,
@@ -268,12 +266,12 @@ def test_neutral_reobservation_aborts_false_positive_revision() -> None:
             )
         if "Revise ONLY" in prompt:
             raise AssertionError("Stage 5 revision should be aborted when neutral re-observation confirms initial claim!")
-        return "The mug is closest to the lamp.\nAnswer: (a) mug\nBounding Box: [100, 400, 250, 600]"
+        return "The mug is in front of the lamp.\nAnswer: (a) mug\nBounding Box: [100, 400, 250, 600]"
 
     def logits(_img: Image.Image | None, _prompt: str, letters: Sequence[str]) -> dict[str, float]:
         return {ltr: (1.5 if ltr == "A" else 0.0) for ltr in letters}
 
-    # Noisy depth wrongly puts book at exact lamp depth (0.40) and mug far away (0.95) -> false superlative_conflict!
+    # Noisy depth wrongly puts mug behind lamp (dz=+0.55 > 0.08 margin) -> false geometry_conflict!
     depth = MockDepthBackend(
         default_depth=0.5,
         box_depths=[
@@ -282,7 +280,11 @@ def test_neutral_reobservation_aborts_false_positive_revision() -> None:
             ([0.39, 0.40, 0.50, 0.60], 0.40),
         ],
     )
-    pipe = HSGGEVPVPipeline(MockVLMBackend(gen, logits), depth_backend=depth, config=make_ablation_config("full"))
+    pipe = HSGGEVPVPipeline(
+        MockVLMBackend(gen, logits),
+        depth_backend=depth,
+        config=make_ablation_config("full", require_reobs_disagreement=True),
+    )
     trace = pipe.run_one(q, _blank_image())
 
     assert trace.conflict_claim_ids == ["c1"]
@@ -425,6 +427,7 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
             "bbox": [32.0, 192.0, 96.0, 96.0],
         }
     )
+    revision_prompts: list[str] = []
 
     def gen(_img: Image.Image | None, prompt: str) -> str:
         if "extracting an explicit visual premise checklist" in prompt:
@@ -434,6 +437,16 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
                     "ego_anchor": None,
                     "reasoning_steps": [
                         {
+                            "step_text": "The reference person is wearing white.",
+                            "visual_dependency": {
+                                "type": "attribute",
+                                "subject": "person wearing white",
+                                "predicate": "has_attribute",
+                                "object": "wearing white",
+                                "view": "exo",
+                            },
+                        },
+                        {
                             "step_text": "The lamp is farthest from the person wearing white.",
                             "visual_dependency": {
                                 "type": "relation",
@@ -442,20 +455,18 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
                                 "object": "person wearing white",
                                 "view": "exo",
                             },
-                        }
+                        },
                     ],
                 }
             )
         if "Locate every visible instance" in prompt:
             return json.dumps(
                 {
-                    "entities": [
-                        {"label": "person wearing white", "instances": [{"bbox": [750, 200, 920, 820], "confidence": 0.95}]},
-                        {"label": "lamp", "instances": [{"bbox": [450, 200, 540, 700], "confidence": 0.90}]},
-                        {"label": "kettle", "instances": [{"bbox": [50, 400, 200, 600], "confidence": 0.93}]},
-                        {"label": "mug", "instances": [{"bbox": [550, 450, 620, 560], "confidence": 0.90}]},
-                        {"label": "book", "instances": [{"bbox": [600, 500, 700, 620], "confidence": 0.90}]},
-                    ]
+                    "person wearing white": [[750, 200, 920, 820]],
+                    "lamp": [[450, 200, 540, 700]],
+                    "kettle": [[50, 400, 200, 600]],
+                    "mug": [[550, 450, 620, 560]],
+                    "book": [[600, 500, 700, 620]],
                 }
             )
         if "List up to 3 salient constituent parts" in prompt:
@@ -468,16 +479,9 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
                 }
             )
         if "INDEPENDENT, neutral local visual check" in prompt:
-            return json.dumps(
-                {
-                    "verified_fact": "Kettle [C2] is clearly farthest from the person wearing white.",
-                    "verified_predicate": "farthest_from",
-                    "verified_target_label": "kettle",
-                    "verified_target_tag": "C2",
-                    "confidence": 0.96,
-                }
-            )
+            raise AssertionError("superlative_conflict should skip Stage-4 crop re-observation and use 3D ranking ledger!")
         if "Revise ONLY the conflicting reasoning step" in prompt:
+            revision_prompts.append(prompt)
             return json.dumps(
                 {
                     "revised_reasoning": "Kettle at [50, 400, 200, 600] is farthest.",
@@ -489,7 +493,9 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
             return "Bounding Box: [50, 400, 200, 600]"
         return "Lamp looks far.\nAnswer: (a) lamp\nBounding Box: [450, 200, 540, 700]"
 
-    def logits(image: Image.Image | None, _prompt: str, letters: Sequence[str]) -> dict[str, float]:
+    def logits(image: Image.Image | None, prompt: str, letters: Sequence[str]) -> dict[str, float]:
+        if "attribute" in prompt.lower() or "clearly yes" in prompt.lower():
+            return {ltr: (2.6 if ltr == "A" else -1.2) for ltr in letters}
         if image is not None:
             return {ltr: (2.4 if ltr == "C" else -0.8) for ltr in letters}
         return {ltr: 0.0 for ltr in letters}
@@ -506,7 +512,7 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
     pipe = HSGGEVPVPipeline(mock, depth_backend=depth, config=make_ablation_config("full"))
     trace = pipe.run_one(q, _blank_image())
 
-    # 1. Verify genuine Level-2 BHEP child node & bottom-up parent attributes.
+    # 1. Verify genuine Level-2 BHEP child node & bottom-up parent attributes (triggered on explicit attribute claim).
     assert "white shirt" in trace.entities
     child = trace.entities["white shirt"][0]
     parent = trace.entities["person wearing white"][0]
@@ -519,7 +525,9 @@ def test_bhep_two_level_hierarchy_and_predicate_aware_crd() -> None:
     am_prompts = [call["prompt"] for call in mock.logit_calls if not call["has_image"]]
     assert am_prompts and all("bbox=" in p and "relative_depth=" not in p for p in am_prompts)
 
-    # 3. Verify repair succeeded.
+    # 3. Verify superlative_conflict skipped Stage-4 crop re-observation and passed 3D ranking ledger to Stage 5.
+    assert trace.reobservations == []
+    assert revision_prompts and "HSGG 3D Metric Rankings:" in revision_prompts[0]
     assert trace.intervened is True
     assert trace.final_mcq_correct is True
     assert trace.final_iou is not None and trace.final_iou >= 0.95
@@ -610,5 +618,114 @@ def test_multihop_prereq_filter_prevents_wrong_side_candidate_from_stealing_supe
 
     assert trace.intervened is False
     assert trace.conflict_claim_ids == []
+    assert trace.final_mcq_correct is True
+    assert trace.final_iou is not None and trace.final_iou >= 0.95
+
+
+def test_camera_self_ego_viewer_handles_subject_and_object_without_ungrounded_conflict() -> None:
+    q = SpatialQuestion.from_row(
+        {
+            "id": 2094,
+            "image_path": "ego_camera.jpg",
+            "view": "ego",
+            "hop": "2hop",
+            "question": (
+                "From my perspective, which chair to my left is closest to me? "
+                "<choice>(a) wooden chair, (b) red chair, (c) blue chair</choice>"
+            ),
+            "answer": "(a) wooden chair",
+            "bbox": [64.0, 240.0, 128.0, 144.0],  # norm [0.10, 0.50, 0.30, 0.80]
+        }
+    )
+    detector_prompts: list[str] = []
+
+    def gen(_img: Image.Image | None, prompt: str) -> str:
+        if "extracting an explicit visual premise checklist" in prompt:
+            return json.dumps(
+                {
+                    "view": "ego",
+                    "ego_anchor": "I",
+                    "reasoning_steps": [
+                        {
+                            "step_text": "I am looking into the scene.",
+                            "visual_dependency": {
+                                "type": "perspective",
+                                "subject": "I",
+                                "predicate": "facing",
+                                "object": "away_from_camera",
+                                "view": "ego",
+                                "ref_anchor": "I",
+                            },
+                        },
+                        {
+                            "step_text": "The red chair is to my left.",
+                            "visual_dependency": {
+                                "type": "position",
+                                "subject": "red chair",
+                                "predicate": "left_of",
+                                "object": "me",
+                                "view": "ego",
+                                "ref_anchor": "I",
+                            },
+                        },
+                        {
+                            "step_text": "The red chair is closest to me.",
+                            "visual_dependency": {
+                                "type": "relation",
+                                "subject": "red chair",
+                                "predicate": "closest_to",
+                                "object": "me",
+                                "view": "ego",
+                                "ref_anchor": "I",
+                            },
+                        },
+                    ],
+                }
+            )
+        if "Locate every visible instance" in prompt:
+            detector_prompts.append(prompt)
+            return json.dumps(
+                {
+                    "wooden chair": [[100, 500, 300, 800]],
+                    "red chair": [[220, 420, 380, 680]],
+                    "blue chair": [[720, 480, 900, 820]],
+                }
+            )
+        if "Revise ONLY the conflicting reasoning step" in prompt:
+            assert "HSGG 3D Metric Rankings:" in prompt
+            return json.dumps(
+                {
+                    "revised_reasoning": "Among left-side chairs, wooden chair has smaller depth (0.20 vs 0.72), so it is closest.",
+                    "answer": "(a) wooden chair",
+                    "bounding_box": [100, 500, 300, 800],
+                }
+            )
+        if "Locate the EXACT object" in prompt:
+            return "Bounding Box: [100, 500, 300, 800]"
+        return "Red chair is closest.\nAnswer: (b) red chair\nBounding Box: [220, 420, 380, 680]"
+
+    def logits(_img: Image.Image | None, _prompt: str, letters: Sequence[str]) -> dict[str, float]:
+        return {ltr: (2.0 if ltr == "A" else -0.5) for ltr in letters}
+
+    depth = MockDepthBackend(
+        default_depth=0.5,
+        box_depths=[
+            ([0.10, 0.50, 0.30, 0.80], 0.20),  # wooden chair (left, closest to camera)
+            ([0.22, 0.42, 0.38, 0.68], 0.72),  # red chair (left, farther)
+            ([0.72, 0.48, 0.90, 0.82], 0.12),  # blue chair (closest overall, but on RIGHT side!)
+        ],
+    )
+    pipe = HSGGEVPVPipeline(MockVLMBackend(gen, logits), depth_backend=depth, config=make_ablation_config("full"))
+    trace = pipe.run_one(q, _blank_image())
+
+    # Detector never asked to locate camera-self pronouns ("I" / "me")
+    assert detector_prompts and "'I'" not in detector_prompts[0] and "'me'" not in detector_prompts[0]
+    # c1 ("I facing away_from_camera") and c2 ("red chair left_of me") are SUPPORTED (not entity_ungrounded!)
+    assert trace.verifications[0].status == "SUPPORTED"
+    assert trace.verifications[1].status == "SUPPORTED"
+    # c3 ("red chair closest_to me") is caught as superlative_conflict (wooden chair wins after left-side filter!)
+    assert trace.verifications[2].conflict_type == "superlative_conflict"
+    assert trace.verifications[2].suggested_entity == "wooden chair"
+    assert trace.reobservations == []
     assert trace.final_mcq_correct is True
     assert trace.final_iou is not None and trace.final_iou >= 0.95

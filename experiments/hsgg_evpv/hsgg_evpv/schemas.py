@@ -272,7 +272,7 @@ class PipelineConfig:
     max_reobserve_claims: int = 2
     roi_padding: float = 0.10
     snap_bbox_to_verified_entity: bool = True
-    require_reobs_disagreement: bool = True  # Abort revision if neutral re-observation confirms initial claim
+    require_reobs_disagreement: bool = False  # Soft evidence injection by default (hard veto hurts recall)
 
     # Ablation switches
     decoupled_stage1: bool = True  # Step 1a natural CoT + Step 1b pure-text checklist extraction

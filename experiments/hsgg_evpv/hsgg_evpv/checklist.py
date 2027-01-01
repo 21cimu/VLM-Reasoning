@@ -276,6 +276,30 @@ def get_contrast_predicates(predicate: str) -> list[str]:
     return [canon, "not_related"]
 
 
+CAMERA_VIEWER_ALIASES: frozenset[str] = frozenset(
+    {
+        "i",
+        "me",
+        "my",
+        "myself",
+        "viewer",
+        "the viewer",
+        "camera",
+        "the camera",
+        "observer",
+        "the observer",
+    }
+)
+
+
+def is_camera_viewer(label: str | None) -> bool:
+    """Return True when a phrase refers to the camera/viewer itself rather than a scene object."""
+    if not label:
+        return False
+    norm = re.sub(r"\s+", " ", label.strip().lower()).rstrip(".,;:")
+    return norm in CAMERA_VIEWER_ALIASES
+
+
 def is_geometric_predicate(predicate: str) -> bool:
     return canonicalize_predicate(predicate) in GEOMETRIC_PREDICATES
 
@@ -330,6 +354,7 @@ def build_checklist_extraction_prompt(
         "Rules:\n"
         "- If the question is from a person/object's perspective, ALWAYS fill ego_anchor and include a 'facing' claim for ego_anchor.\n"
         "- Always resolve pronouns ('him', 'her', 'his', 'their') to the concrete ego_anchor phrase.\n"
+        "- For claims about the chosen object, use the exact concrete phrase from Draft chosen object (never generic placeholders like 'the object' or 'white object').\n"
         "- Keep 1 to 4 concise verifiable claims; set visual_dependency to null for pure logic steps.\n"
     )
 
@@ -771,6 +796,14 @@ def _parse_dependency_item(
     # Resolve pronoun references ("him", "her", "them") to explicit ego anchor.
     if obj and obj.lower() in {"him", "her", "them", "the person", "anchor"} and ref_anchor:
         obj = ref_anchor
+
+    # Semantic bug fix: "on_left_side" / "on_right_side" paired with a concrete reference object
+    # expresses a binary relative direction (left_of / right_of), not unary image-side position.
+    if obj and obj.lower() not in {"image", "the image", "frame", "screen"}:
+        if predicate == "on_left_side":
+            predicate = "left_of"
+        elif predicate == "on_right_side":
+            predicate = "right_of"
 
     ctype = str(raw_dep.get("type") or "relation").strip().lower()
     if ctype not in {"attribute", "position", "relation", "perspective"}:

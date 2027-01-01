@@ -13,6 +13,7 @@ from .checklist import (
     extract_json_object,
     get_antonym,
     get_contrast_predicates,
+    is_camera_viewer,
     is_geometric_predicate,
 )
 from .geometry import (
@@ -143,16 +144,11 @@ class NativeVLMDetector:
         if not unique:
             return {}
         prompt = (
-            "Locate every visible instance in the image for each object label listed below.\n"
-            "If multiple distinct instances match a label, list ALL matching instances with brief distinguishing attributes.\n"
+            "Locate every visible instance in the image for each label below.\n"
+            "If multiple instances match a label, include all of their boxes; if absent, use [].\n"
             f"Labels: {unique}\n\n"
-            "Return ONLY a valid JSON object:\n"
-            "{\n"
-            '  "entities": [\n'
-            '    {"label": "<exact label from list>", "instances": [{"bbox": [x1, y1, x2, y2], "attributes": ["..."], "confidence": 0.9}]}\n'
-            "  ]\n"
-            "}\n"
-            "Coordinates must be integers in [0, 1000] format [x1, y1, x2, y2].\n"
+            "Return ONLY a compact JSON object mapping each exact label to a list of [x1, y1, x2, y2] boxes in [0, 1000]:\n"
+            '{"label_1": [[x1, y1, x2, y2]], "label_2": [[x1, y1, x2, y2], [x1, y1, x2, y2]]}\n'
         )
         raw = self.vlm.generate(image, prompt, max_new_tokens=512)
         self.call_count += 1
@@ -162,54 +158,82 @@ class NativeVLMDetector:
 def parse_entity_localization(
     raw_text: str, requested_labels: Sequence[str]
 ) -> dict[str, list[dict[str, Any]]]:
-    """Parse batched JSON detections into {label: [{bbox_norm, attributes, confidence}]}."""
+    """Parse compact or verbose JSON detections (with truncation-safe regex recovery)."""
     results: dict[str, list[dict[str, Any]]] = {lbl: [] for lbl in requested_labels}
+    lower_map = {lbl.lower(): lbl for lbl in requested_labels}
+
+    def _match_label(raw_lbl: str) -> str | None:
+        m = lower_map.get(raw_lbl.lower())
+        if m is not None:
+            return m
+        for req in requested_labels:
+            if req.lower() in raw_lbl.lower() or raw_lbl.lower() in req.lower():
+                return req
+        return None
+
     payload = extract_json_object(raw_text)
     if payload is None:
+        # Truncation-safe recovery: salvage any complete "label": [[x1,y1,x2,y2], ...] entries
+        # emitted before a possible token cap without making extra VLM calls.
+        entry_pat = re.compile(r'"([^"]+)"\s*:\s*(\[\s*\[[^\]]+\](?:\s*,\s*\[[^\]]+\])*\s*\])')
+        box_pat = re.compile(
+            r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
+        )
+        for raw_lbl, boxes_str in entry_pat.findall(raw_text or ""):
+            matched = _match_label(raw_lbl.strip())
+            if matched is None:
+                continue
+            for m in box_pat.finditer(boxes_str):
+                vals = [float(m.group(i)) for i in range(1, 5)]
+                results[matched].append(
+                    {"bbox_norm": qwen1000_to_norm_xyxy(vals), "attributes": [], "confidence": 0.85}
+                )
         return results
 
     raw_entities = payload.get("entities")
     if isinstance(raw_entities, list):
         items = raw_entities
     elif isinstance(payload, dict):
-        # Also tolerate flat {"label": [[x1, y1, x2, y2], ...]} format.
         items = [{"label": k, "instances": v} for k, v in payload.items() if k != "entities"]
     else:
         items = []
 
-    lower_map = {lbl.lower(): lbl for lbl in requested_labels}
     for item in items:
         if not isinstance(item, dict):
             continue
         raw_lbl = str(item.get("label", "")).strip()
         if not raw_lbl:
             continue
-        matched_lbl = lower_map.get(raw_lbl.lower())
-        if matched_lbl is None:
-            for req in requested_labels:
-                if req.lower() in raw_lbl.lower() or raw_lbl.lower() in req.lower():
-                    matched_lbl = req
-                    break
+        matched_lbl = _match_label(raw_lbl)
         if matched_lbl is None:
             continue
 
         raw_insts = item.get("instances")
         if raw_insts is None and "bbox" in item:
             raw_insts = [item]
+        if isinstance(raw_insts, list) and len(raw_insts) == 4 and all(isinstance(v, (int, float)) for v in raw_insts):
+            # Tolerate single flat box {"label": [x1, y1, x2, y2]}
+            raw_insts = [raw_insts]
         if not isinstance(raw_insts, list):
             continue
 
         for inst in raw_insts:
             if isinstance(inst, list) and len(inst) == 4:
-                bbox_norm = qwen1000_to_norm_xyxy(inst)
+                try:
+                    bbox_norm = qwen1000_to_norm_xyxy([float(v) for v in inst])
+                except (TypeError, ValueError):
+                    continue
                 results[matched_lbl].append(
-                    {"bbox_norm": bbox_norm, "attributes": [], "confidence": 0.8}
+                    {"bbox_norm": bbox_norm, "attributes": [], "confidence": 0.85}
                 )
             elif isinstance(inst, dict):
                 raw_box = inst.get("bbox") or inst.get("bounding_box") or inst.get("box")
                 if not (isinstance(raw_box, list) and len(raw_box) == 4):
                     continue
-                bbox_norm = qwen1000_to_norm_xyxy(raw_box)
+                try:
+                    bbox_norm = qwen1000_to_norm_xyxy([float(v) for v in raw_box])
+                except (TypeError, ValueError):
+                    continue
                 attrs = inst.get("attributes") or []
                 if isinstance(attrs, str):
                     attrs = [attrs]
@@ -317,12 +341,17 @@ class OnDemandHSGGBuilder:
             for cand in claim.candidates:
                 if cand.strip():
                     labels.append(cand.strip())
-        # Deduplicate case-insensitively while preserving first wording.
+        # Deduplicate case-insensitively while preserving first wording; never send camera-self pronouns to detector.
         dedup: list[str] = []
         seen: set[str] = set()
         for lbl in labels:
             key = _normalize_label_key(lbl)
-            if key and key not in seen and key not in {"image", "camera", "him", "her", "them"}:
+            if (
+                key
+                and key not in seen
+                and not is_camera_viewer(key)
+                and key not in {"image", "him", "her", "them"}
+            ):
                 seen.add(key)
                 dedup.append(lbl)
         return dedup
@@ -518,19 +547,14 @@ class OnDemandHSGGBuilder:
         node: EntityNode,
         claims: Sequence[VisualDependencyClaim],
     ) -> bool:
+        """Trigger Level-2 part expansion strictly on demand (multi-instance or explicit attribute check)."""
         if self.config.bhep_max_depth < 2 or not self.config.enable_bhep_attributes:
             return False
         if node.is_ambiguous_multi_instance:
             return True
-        lbl_low = node.label.lower()
-        composite_cues = ("wearing", "holding", "with ", " in ", "carrying", "sitting", "standing")
-        if any(cue in lbl_low for cue in composite_cues):
-            return True
+        node_key = _normalize_label_key(node.label)
         for c in claims:
-            if _normalize_label_key(c.subject) == _normalize_label_key(node.label) and c.claim_type in {
-                "attribute",
-                "perspective",
-            }:
+            if c.claim_type == "attribute" and _normalize_label_key(c.subject) == node_key:
                 return True
         return False
 
@@ -743,6 +767,9 @@ class OnDemandHSGGBuilder:
         candidates = claim.candidates or []
         ranking: list[dict[str, Any]] = []
         pred = canonicalize_predicate(claim.predicate)
+        camera_ref = ref_node is None and (
+            is_camera_viewer(claim.obj) or is_camera_viewer(claim.ref_anchor)
+        )
 
         for cand_lbl in candidates:
             nodes = _lookup_nodes(entities, cand_lbl)
@@ -751,11 +778,14 @@ class OnDemandHSGGBuilder:
             node = _select_primary_node(nodes)
             assert node is not None
             if pred in {"closest_to", "farthest_from", "closer_to", "farther_from"}:
-                if ref_node is None:
+                if ref_node is not None:
+                    metric = compute_3d_proxy_distance(
+                        node.bbox_norm, node.depth_median, ref_node.bbox_norm, ref_node.depth_median, image_size
+                    )
+                elif camera_ref and node.depth_median is not None:
+                    metric = float(node.depth_median)
+                else:
                     continue
-                metric = compute_3d_proxy_distance(
-                    node.bbox_norm, node.depth_median, ref_node.bbox_norm, ref_node.depth_median, image_size
-                )
             elif pred in {"highest", "lowest"}:
                 _, cy = box_center(node.bbox_norm)
                 metric = cy  # smaller cy = higher in image
@@ -890,13 +920,17 @@ class OnDemandHSGGBuilder:
                 ego_anchors.append(c.ref_anchor)
         default_ego_anchor_node: EntityNode | None = None
         if question.view == "ego" and ego_anchors:
-            for anc_lbl in ego_anchors:
-                anchor_nodes = _lookup_nodes(entities, anc_lbl)
-                anchor_primary = _select_primary_node(anchor_nodes)
-                if anchor_primary is not None:
-                    default_ego_anchor_node = anchor_primary
-                    cached_ego_heading, cached_ego_crd = self._estimate_ego_heading(image, anchor_primary)
-                    break
+            if any(is_camera_viewer(anc) for anc in ego_anchors):
+                # Camera-wearer ("I" / "the viewer") shares the camera forward frame directly.
+                cached_ego_heading = "away_from_camera"
+            else:
+                for anc_lbl in ego_anchors:
+                    anchor_nodes = _lookup_nodes(entities, anc_lbl)
+                    anchor_primary = _select_primary_node(anchor_nodes)
+                    if anchor_primary is not None:
+                        default_ego_anchor_node = anchor_primary
+                        cached_ego_heading, cached_ego_crd = self._estimate_ego_heading(image, anchor_primary)
+                        break
 
         # Collect Hop-1 directional/positional filter claims on the target answer so superlative
         # ranking evaluates ONLY candidates satisfying prerequisite multi-hop constraints.
@@ -927,7 +961,15 @@ class OnDemandHSGGBuilder:
             f_ref = _select_primary_node(_lookup_nodes(entities, c.obj)) if c.obj else None
             if f_ref is None and c.view == "ego":
                 f_ref = _select_primary_node(_lookup_nodes(entities, c.ref_anchor)) or default_ego_anchor_node
-            prereq_filters.append((cp, f_ref, c.view, cached_ego_heading))
+            f_pred = cp
+            if f_ref is None and (is_camera_viewer(c.obj) or is_camera_viewer(c.ref_anchor)):
+                f_pred = {
+                    "left_of": "on_left_side",
+                    "right_of": "on_right_side",
+                    "above": "on_top_side",
+                    "below": "on_bottom_side",
+                }.get(cp, cp)
+            prereq_filters.append((f_pred, f_ref, c.view, cached_ego_heading))
 
         for claim in initial.claims:
             subj_nodes = _lookup_nodes(entities, claim.subject)
@@ -1004,8 +1046,19 @@ class OnDemandHSGGBuilder:
 
             elif subj_node is not None:
                 if self.config.enable_garf:
+                    geom_pred = claim.predicate
+                    if obj_node is None and (
+                        is_camera_viewer(claim.obj)
+                        or (claim.view == "ego" and is_camera_viewer(claim.ref_anchor))
+                    ):
+                        geom_pred = {
+                            "left_of": "on_left_side",
+                            "right_of": "on_right_side",
+                            "above": "on_top_side",
+                            "below": "on_bottom_side",
+                        }.get(claim.predicate, claim.predicate)
                     geometry = evaluate_spatial_geometry(
-                        predicate=claim.predicate,
+                        predicate=geom_pred,
                         subj_box=subj_node.bbox_norm,
                         obj_box=obj_node.bbox_norm if obj_node is not None else None,
                         subj_z=subj_node.depth_median,

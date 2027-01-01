@@ -173,9 +173,13 @@ class HSGGEVPVPipeline:
         if flagged and self.config.enable_revision:
             claim_by_id = {c.claim_id: c for c in initial.claims}
 
-            # Stage 4: Neutral (context-blind) local ROI + SoM re-observation on conflicting relations
+            # Stage 4: Neutral local ROI + SoM re-observation for visual-perception conflicts.
+            # Pure 3D metric ranking conflicts (superlative_conflict) rely directly on the HSGG 3D ledger
+            # rather than asking the frozen VLM to eyeball 3D distance on a crop.
             if self.config.enable_local_reobserve:
                 for ver in flagged:
+                    if ver.conflict_type == "superlative_conflict":
+                        continue
                     claim = claim_by_id[ver.claim_id]
                     ev = ev_by_id.get(ver.claim_id, RelationEvidence(claim_id=ver.claim_id))
                     reobs = reobserve_conflict(
@@ -190,10 +194,11 @@ class HSGGEVPVPipeline:
                     vlm_calls += 1
                     reobservations.append(reobs)
 
-            # Anti-regression gate: if independent neutral re-observation confirms the initial claim, keep initial answer.
+            # Optional anti-regression abort gate (disabled by default; soft evidence injection is preferred).
             if (
                 self.config.enable_local_reobserve
                 and self.config.require_reobs_disagreement
+                and reobservations
                 and reobservations_confirm_initial(initial.claims, reobservations, verifications, initial, question)
             ):
                 revision_aborted = True
@@ -209,6 +214,7 @@ class HSGGEVPVPipeline:
                     reobservations=reobservations,
                     entities=entities,
                     config=self.config,
+                    evidences=evidences,
                 )
                 vlm_calls += 1
 
