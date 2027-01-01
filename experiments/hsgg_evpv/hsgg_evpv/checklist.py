@@ -281,14 +281,14 @@ def is_geometric_predicate(predicate: str) -> bool:
 
 
 def build_natural_initial_prompt(question: SpatialQuestion) -> str:
-    """Step 1a (decoupled): natural unconstrained spatial reasoning + official Answer/BBox format."""
+    """Step 1a (decoupled): natural concise spatial reasoning + official Answer/BBox format."""
     options_str = ", ".join(f"({k}) {v}" for k, v in sorted(question.options.items()))
     return (
-        f"{question.stem}\n"
-        f"Choices: {options_str}\n\n"
-        "Think step by step about the relevant objects, perspective (if from a person's viewpoint), "
-        "and spatial relations in the image. Then provide your final answer and the bounding box "
-        "of the exact object corresponding to your answer in [0, 1000] integer coordinates.\n\n"
+        f"{question.stem} <choice>{options_str}</choice>\n\n"
+        "Think concisely step by step (3-5 short sentences) about the relevant objects, "
+        "perspective (if from a person's viewpoint), and spatial relations in the image. "
+        "Then provide your final answer and the bounding box of the exact object corresponding "
+        "to your answer in [0, 1000] integer coordinates.\n\n"
         "Please end your response with these exact two lines:\n"
         "Answer: (x) option text\n"
         "Bounding Box: [x1, y1, x2, y2]\n"

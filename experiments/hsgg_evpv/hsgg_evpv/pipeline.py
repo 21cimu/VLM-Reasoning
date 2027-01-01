@@ -86,7 +86,7 @@ class HSGGEVPVPipeline:
         # Stage 1: Initial reasoning + EVPV visual dependency checklist
         if self.config.decoupled_stage1:
             nat_prompt = build_natural_initial_prompt(question)
-            nat_raw = self.vlm.generate(image, nat_prompt, max_new_tokens=640)
+            nat_raw = self.vlm.generate(image, nat_prompt, max_new_tokens=1024)
             vlm_calls += 1
             if baseline_only:
                 initial = parse_decoupled_stage1(nat_raw, "", question)

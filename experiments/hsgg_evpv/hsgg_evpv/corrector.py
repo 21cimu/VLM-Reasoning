@@ -255,9 +255,12 @@ def reobservations_confirm_initial(
             canonicalize_predicate(ro.verified_predicate) == canonicalize_predicate(claim.predicate)
         )
         target_agrees = True
-        if ro.verified_target_label and init_opt:
+        expected_subj = claim.subject.strip().lower()
+        if ro.verified_target_label:
             ro_t = ro.verified_target_label.strip().lower()
-            target_agrees = (ro_t in init_opt) or (init_opt in ro_t)
+            subj_match = bool(expected_subj) and ((ro_t in expected_subj) or (expected_subj in ro_t))
+            opt_match = bool(init_opt) and ((ro_t in init_opt) or (init_opt in ro_t))
+            target_agrees = subj_match or opt_match
         if not (pred_agrees and target_agrees):
             return False
     return True
