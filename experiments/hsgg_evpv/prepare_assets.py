@@ -310,12 +310,18 @@ def resolve_or_download_dataset(
             )
         from huggingface_hub import snapshot_download
 
+        print(
+            f"Downloading {len(missing_images)} missing dataset images into {effective_data_dir}...",
+            flush=True,
+        )
+        # Avoid O(N_repo * N_patterns) fnmatch stalls when pulling hundreds/thousands of images.
+        patterns = ["data/images/*"] if len(missing_images) > 500 else missing_images
         snapshot_download(
             DATA_REPO_ID,
             repo_type="dataset",
             revision=DATA_REVISION,
             local_dir=str(effective_data_dir),
-            allow_patterns=missing_images,
+            allow_patterns=patterns,
             max_workers=4,
         )
         still_missing = [rel for rel in required_images if not (effective_data_dir / rel).is_file()]
@@ -354,7 +360,10 @@ def main() -> None:
     data_dir = Path(args.data_dir).resolve() if args.data_dir else (run_dir / "benchmark")
 
     manifest_tag = "dev" if args.mode in {"prepare", "dev", "suite"} else args.mode
-    manifest_out = run_dir / "manifests" / f"manifest_{manifest_tag}_seed{args.seed}.json"
+    if manifest_tag == "dev" and args.dev_limit != 200:
+        manifest_out = run_dir / "manifests" / f"manifest_dev_n{args.dev_limit}_seed{args.seed}.json"
+    else:
+        manifest_out = run_dir / "manifests" / f"manifest_{manifest_tag}_seed{args.seed}.json"
 
     resolved_data_dir, resolved_manifest, count = resolve_or_download_dataset(
         data_dir=data_dir,

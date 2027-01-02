@@ -210,7 +210,7 @@ if [[ "$mode" == prepare-all ]]; then
   if [[ "${SKIP_MHS_4B:-0}" != "1" ]]; then
     stage_assets prepare mhs-4b ""
   fi
-  printf 'All HSGG + EVPV assets (qwen3-4b + mhs-4b + depth + 200-Q dev) verified at %s.\n' "$PWD"
+  printf 'All HSGG + EVPV assets (qwen3-4b + mhs-4b + depth + %s-Q dev) verified at %s.\n' "${DEV_LIMIT:-200}" "$PWD"
   exit 0
 fi
 
@@ -243,12 +243,12 @@ if [[ "$mode" == all ]]; then
   run_eval_stage smoke "$model_preset" "$model_path_override" full "$all_dir/01_smoke_qwen3_4b" \
     2>&1 | tee -a "$all_dir/master_console.log"
 
-  printf '\n[Stage 2/3] Running 200-question 6-ablation main suite (%s)...\n' "$model_preset" | tee -a "$all_dir/master_console.log"
+  printf '\n[Stage 2/3] Running %s-question main suite (%s)...\n' "${DEV_LIMIT:-200}" "$model_preset" | tee -a "$all_dir/master_console.log"
   run_eval_stage suite "$model_preset" "$model_path_override" "$second_arg" "$all_dir/02_suite_qwen3_4b" \
     2>&1 | tee -a "$all_dir/master_console.log"
 
   if [[ "${SKIP_MHS_4B:-0}" != "1" ]]; then
-    printf '\n[Stage 3/3] Running 200-question strong-backbone comparison (mhs-4b)...\n' | tee -a "$all_dir/master_console.log"
+    printf '\n[Stage 3/3] Running %s-question strong-backbone comparison (mhs-4b)...\n' "${DEV_LIMIT:-200}" | tee -a "$all_dir/master_console.log"
     run_eval_stage suite mhs-4b "" "${MHS_ABLATIONS:-baseline_only,full}" "$all_dir/03_suite_mhs_4b" \
       2>&1 | tee -a "$all_dir/master_console.log"
   else
